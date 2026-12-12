@@ -3,6 +3,7 @@ package chat
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"log"
 	"net/http"
 	"net/url"
@@ -10,17 +11,21 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gorilla/websocket"
 	"golang.org/x/time/rate"
 )
 
 const (
-	writeWait      = 10 * time.Second
-	pongWait       = 60 * time.Second
-	pingPeriod     = (pongWait * 9) / 10
-	maxMessageSize = 512
-	maxHistory     = 50
+	writeWait        = 10 * time.Second
+	pongWait         = 60 * time.Second
+	pingPeriod       = (pongWait * 9) / 10
+	maxMessageSize   = 4096
+	maxChatRunes     = 500
+	typingRatePerSec = 2
+	typingBurst      = 8
+	maxHistory       = 50
 	// Per-client outbound queue. Bigger than the burst a client can absorb, so a
 	// slow reader is dropped by policy rather than by accident.
 	sendBufferSize = 1024
@@ -106,6 +111,13 @@ type Client struct {
 	since uint64
 	// limiter is per-connection; nil disables rate limiting for this client.
 	limiter *rate.Limiter
+	// typingLimiter drops excess typing frames silently so a noisy client cannot
+	// flood the hub loop without tripping chat rate-limit metrics.
+	typingLimiter *rate.Limiter
+}
+
+func newTypingLimiter() *rate.Limiter {
+	return rate.NewLimiter(rate.Limit(typingRatePerSec), typingBurst)
 }
 
 type Hub struct {
@@ -346,13 +358,18 @@ func (h *Hub) broadcastPresence() {
 		Connections: len(h.clients),
 	}
 	if b, err := json.Marshal(msg); err == nil {
+		evicted := false
 		for client := range h.clients {
 			select {
 			case client.send <- b:
 			default:
 				close(client.send)
 				delete(h.clients, client)
+				evicted = true
 			}
+		}
+		if evicted {
+			h.syncCounts()
 		}
 	}
 }
@@ -410,6 +427,7 @@ func (h *Hub) Run() {
 				default:
 					close(client.send)
 					delete(h.clients, client)
+					h.syncCounts()
 				}
 			}
 			h.broadcastPresence()
@@ -494,13 +512,19 @@ func (h *Hub) Run() {
 			}
 
 			// 广播给所有客户端
+			evicted := false
 			for client := range h.clients {
 				select {
 				case client.send <- rawMessage:
 				default:
 					close(client.send)
 					delete(h.clients, client)
+					evicted = true
 				}
+			}
+			if evicted {
+				h.syncCounts()
+				h.broadcastPresence()
 			}
 		}
 	}
@@ -534,6 +558,11 @@ func (c *Client) readPump() {
 		return nil
 	})
 
+	typingLimiter := c.typingLimiter
+	if typingLimiter == nil {
+		typingLimiter = newTypingLimiter()
+	}
+
 	for {
 		_, message, err := c.conn.ReadMessage()
 		if err != nil {
@@ -551,12 +580,33 @@ func (c *Client) readPump() {
 			continue
 		}
 
+		if event.Type == "typing" {
+			if !typingLimiter.Allow() {
+				continue
+			}
+		}
+
 		if event.Type == "image" {
 			// An image message is just a reference; make sure the sender uploaded it,
 			// otherwise anyone could point a message at someone else's upload.
-			if c.media == nil || !c.media.Owns(strings.TrimSpace(event.Content), c.sessionID) {
+			event.Content = strings.TrimSpace(event.Content)
+			if c.media == nil || !c.media.Owns(event.Content, c.sessionID) {
 				continue
 			}
+		}
+
+		if event.Type == "chat" && utf8.RuneCountInString(event.Content) > maxChatRunes {
+			if payload, err := json.Marshal(EventMessage{
+				Type:   "notice",
+				Notice: fmt.Sprintf("单条消息最多 %d 字", maxChatRunes),
+			}); err == nil {
+				select {
+				case c.send <- payload:
+				default:
+				}
+			}
+
+			continue
 		}
 
 		// Rate limiting only applies to chat: typing is inherently chatty and is
@@ -588,11 +638,19 @@ func (c *Client) readPump() {
 		// Identity is overwritten from the session, never taken from the payload:
 		// that is what makes impersonation impossible.
 		profile := c.currentProfile()
-		event.Sender = profile.Display()
-		event.ClientId = profile.SessionID
-		event.Time = time.Now().Format("15:04:05")
+		out := EventMessage{
+			Type:     event.Type,
+			Sender:   profile.Display(),
+			ClientId: profile.SessionID,
+			Time:     time.Now().Format("15:04:05"),
+		}
+		if event.Type == "typing" {
+			out.IsTyping = event.IsTyping
+		} else {
+			out.Content = event.Content
+		}
 
-		encoded, err := json.Marshal(event)
+		encoded, err := json.Marshal(out)
 		if err != nil {
 			continue
 		}

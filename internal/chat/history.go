@@ -17,6 +17,11 @@ type HistorySink interface {
 	Close() error
 }
 
+type historyOp struct {
+	fn   func() error
+	done chan error
+}
+
 // HistoryStore persists chat messages to SQLite.
 //
 // Writes go through one goroutine that batches them into a single transaction:
@@ -24,7 +29,9 @@ type HistorySink interface {
 // broadcast path and stall every connected client.
 type HistoryStore struct {
 	db     *sql.DB
+	keep   int
 	queue  chan EventMessage
+	ops    chan historyOp
 	done   chan struct{}
 	closed sync.Once
 
@@ -48,6 +55,7 @@ const (
 	historyBatchSize  = 32
 	historyFlushEvery = 50 * time.Millisecond
 	historyQueueSize  = 1024
+	historyPruneEvery = 100
 )
 
 // OpenHistory opens (or creates) the database, applies the schema and prunes rows
@@ -62,6 +70,7 @@ func OpenHistory(path string, keep int) (*HistoryStore, error) {
 	db.SetMaxOpenConns(1)
 
 	if _, err := db.Exec(`
+		PRAGMA busy_timeout = 5000;
 		PRAGMA journal_mode = WAL;
 		PRAGMA synchronous = NORMAL;
 		CREATE TABLE IF NOT EXISTS messages (
@@ -89,7 +98,9 @@ func OpenHistory(path string, keep int) (*HistoryStore, error) {
 
 	store := &HistoryStore{
 		db:    db,
+		keep:  keep,
 		queue: make(chan EventMessage, historyQueueSize),
+		ops:   make(chan historyOp),
 		done:  make(chan struct{}),
 	}
 
@@ -259,9 +270,33 @@ func reverseHistory(reversed []EventMessage) []EventMessage {
 	return out
 }
 
+// do runs fn on the writer goroutine after draining and flushing all queued
+// messages, so synchronous lookups and deletions never race an in-flight batch.
+func (s *HistoryStore) do(fn func() error) error {
+	if s.ops == nil {
+		return fn()
+	}
+
+	op := historyOp{fn: fn, done: make(chan error, 1)}
+
+	select {
+	case s.ops <- op:
+		return <-op.done
+	case <-s.done:
+		return fn()
+	}
+}
+
+// Flush waits until every message already passed to Append has been committed.
+func (s *HistoryStore) Flush() error {
+	return s.do(func() error { return nil })
+}
+
 // Message returns one persisted message by sequence number. Used by the admin
 // delete path to clean up an attached image before the row disappears.
 func (s *HistoryStore) Message(seq uint64) (EventMessage, bool, error) {
+	_ = s.Flush()
+
 	rows, err := s.db.Query(
 		`SELECT seq, session_id, sender, content, time, kind FROM messages WHERE seq = ?`,
 		seq,
@@ -283,14 +318,16 @@ func (s *HistoryStore) Message(seq uint64) (EventMessage, bool, error) {
 	return messages[0], true, nil
 }
 
-// Delete removes one persisted message. It is synchronous so an admin deletion
-// is durable before the caller returns.
+// Delete removes one persisted message after flushing any pending appends so an
+// in-flight batch cannot resurrect a moderated message.
 func (s *HistoryStore) Delete(seq uint64) error {
-	if _, err := s.db.Exec(`DELETE FROM messages WHERE seq = ?`, seq); err != nil {
-		return fmt.Errorf("delete message: %w", err)
-	}
+	return s.do(func() error {
+		if _, err := s.db.Exec(`DELETE FROM messages WHERE seq = ?`, seq); err != nil {
+			return fmt.Errorf("delete message: %w", err)
+		}
 
-	return nil
+		return nil
+	})
 }
 
 // Append enqueues a message for persistence. It never blocks the caller: when the
@@ -329,6 +366,8 @@ func (s *HistoryStore) run() {
 	defer ticker.Stop()
 
 	batch := make([]EventMessage, 0, historyBatchSize)
+	sincePrune := 0
+	queueClosed := false
 
 	flush := func() {
 		if len(batch) == 0 {
@@ -340,12 +379,48 @@ func (s *HistoryStore) run() {
 			s.errors++
 			s.mu.Unlock()
 			log.Printf("警告: 历史写入失败: %v", err)
+		} else if s.keep > 0 {
+			sincePrune += len(batch)
+			if sincePrune >= historyPruneEvery {
+				sincePrune = 0
+				if err := s.prune(s.keep); err != nil {
+					log.Printf("警告: 历史清理失败: %v", err)
+				}
+			}
 		}
 
 		batch = batch[:0]
 	}
 
+	drainQueue := func() {
+		for !queueClosed {
+			select {
+			case msg, ok := <-s.queue:
+				if !ok {
+					queueClosed = true
+					flush()
+					return
+				}
+
+				batch = append(batch, msg)
+				if len(batch) >= historyBatchSize {
+					flush()
+				}
+			default:
+				flush()
+				return
+			}
+		}
+
+		flush()
+	}
+
 	for {
+		if queueClosed {
+			flush()
+			return
+		}
+
 		select {
 		case msg, ok := <-s.queue:
 			if !ok {
@@ -371,6 +446,10 @@ func (s *HistoryStore) run() {
 
 		commit:
 			flush()
+
+		case op := <-s.ops:
+			drainQueue()
+			op.done <- op.fn()
 
 		case <-ticker.C:
 			flush()

@@ -80,15 +80,16 @@ func Routes(deps Deps) http.Handler {
 		}
 
 		client := &Client{
-			hub:       hub,
-			conn:      conn,
-			send:      make(chan []byte, sendBufferSize),
-			profile:   profile,
-			since:     parseSince(r.URL.Query().Get("since")),
-			limiter:   hub.RateLimit().newLimiter(),
-			sessionID: profile.SessionID,
-			resolve:   store.profileFor,
-			media:     deps.Media,
+			hub:           hub,
+			conn:          conn,
+			send:          make(chan []byte, sendBufferSize),
+			profile:       profile,
+			since:         parseSince(r.URL.Query().Get("since")),
+			limiter:       hub.RateLimit().newLimiter(),
+			typingLimiter: newTypingLimiter(),
+			sessionID:     profile.SessionID,
+			resolve:       store.profileFor,
+			media:         deps.Media,
 		}
 
 		// Same reason as in readPump: after Shutdown, nobody drains register.

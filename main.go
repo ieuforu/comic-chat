@@ -27,7 +27,6 @@ const maxPersistedMessages = 2000
 
 func main() {
 	hub := chat.NewHub()
-	go hub.Run()
 
 	staticFS, err := fs.Sub(distFS, "web/dist")
 	if err != nil {
@@ -99,6 +98,10 @@ func main() {
 		hub.BroadcastProfile(prefix, display)
 	})
 
+	// Launch the event loop only after Restore and SetHistorySink have finished, so
+	// Run owns seq, history, and sink exclusively from its first iteration.
+	go hub.Run()
+
 	srv := &http.Server{
 		Addr: addr,
 		Handler: chat.Routes(chat.Deps{
@@ -116,36 +119,59 @@ func main() {
 		IdleTimeout:       120 * time.Second,
 	}
 
+	// Profiling lives on its own listener; nothing is exposed unless DEBUG_ADDR
+	// is set (e.g. DEBUG_ADDR=127.0.0.1:6060).
+	var debugServer *http.Server
+	if debugAddr := os.Getenv("DEBUG_ADDR"); debugAddr != "" {
+		debugServer = &http.Server{
+			Addr:              debugAddr,
+			Handler:           debugRoutes(hub),
+			ReadHeaderTimeout: 5 * time.Second,
+		}
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	shutdownDone := make(chan struct{})
+
 	go func() {
+		defer close(shutdownDone)
+
 		<-ctx.Done()
 
 		log.Println("收到退出信号，开始优雅关闭")
 
-		// WebSocket 连接是 hijacked 的，Shutdown 不会等它们，必须先主动关闭。
-		hub.Shutdown()
-
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 
+		// Stop HTTP listeners first so in-flight handlers (/api/upload, /api/history,
+		// /api/admin/delete) finish before MediaStore and HistoryStore close SQLite.
+		// Hijacked WebSocket connections do not block http.Server.Shutdown.
 		if err := srv.Shutdown(shutdownCtx); err != nil {
 			log.Println("HTTP 关闭超时:", err)
 		}
+
+		if debugServer != nil {
+			if err := debugServer.Shutdown(shutdownCtx); err != nil {
+				log.Println("debug HTTP 关闭超时:", err)
+			}
+		}
+
+		if media != nil {
+			if err := media.Close(); err != nil {
+				log.Println("关闭图片存储失败:", err)
+			}
+		}
+
+		// Close active WebSocket connections and flush buffered history writes before
+		// closing the SQLite database.
+		hub.Shutdown()
 	}()
 
-	// Profiling lives on its own listener; nothing is exposed unless DEBUG_ADDR
-	// is set (e.g. DEBUG_ADDR=127.0.0.1:6060).
-	if debugAddr := os.Getenv("DEBUG_ADDR"); debugAddr != "" {
+	if debugServer != nil {
 		go func() {
-			debugServer := &http.Server{
-				Addr:              debugAddr,
-				Handler:           debugRoutes(hub),
-				ReadHeaderTimeout: 5 * time.Second,
-			}
-
-			log.Printf("pprof 已开启: http://%s/debug/pprof/", debugAddr)
+			log.Printf("pprof 已开启: http://%s/debug/pprof/", debugServer.Addr)
 
 			if err := debugServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				log.Println("debug listener 异常:", err)
@@ -161,5 +187,6 @@ func main() {
 		log.Fatal("服务异常退出:", err)
 	}
 
+	<-shutdownDone
 	log.Println("已退出")
 }

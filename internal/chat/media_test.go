@@ -322,3 +322,128 @@ func TestMediaDeleteRemovesFileAndRow(t *testing.T) {
 		t.Fatal("Open after Delete should fail")
 	}
 }
+
+func TestMediaTotalByteQuotaPrunesOldestUploads(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+
+	data := pngBytes(t)
+	unitSize := int64(len(data))
+	dir := t.TempDir()
+
+	// Allow at most 2 stored PNGs at once; the 3rd upload must evict the 1st.
+	media, err := NewMediaStore(db, dir, WithMaxTotalBytes(unitSize*2), WithUploadRateLimit(0, 0))
+	if err != nil {
+		t.Fatalf("NewMediaStore: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = media.Close()
+		_ = db.Close()
+	})
+
+	id1, _, _, err := media.Save("session-1", bytes.NewReader(data))
+	if err != nil {
+		t.Fatalf("Save 1: %v", err)
+	}
+
+	id2, _, _, err := media.Save("session-1", bytes.NewReader(data))
+	if err != nil {
+		t.Fatalf("Save 2: %v", err)
+	}
+
+	id3, _, _, err := media.Save("session-1", bytes.NewReader(data))
+	if err != nil {
+		t.Fatalf("Save 3: %v", err)
+	}
+
+	if f, _, err := media.Open(id1); err == nil {
+		f.Close()
+		t.Fatal("oldest upload id1 should have been pruned when quota was exceeded")
+	}
+
+	for _, kept := range []string{id2, id3} {
+		f, _, err := media.Open(kept)
+		if err != nil {
+			t.Fatalf("expected newer upload %s to remain available: %v", kept, err)
+		}
+		f.Close()
+	}
+}
+
+func TestUploadRateLimitIsEnforcedPerSession(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+
+	media, err := NewMediaStore(db, t.TempDir(), WithUploadRateLimit(0.01, 2))
+	if err != nil {
+		t.Fatalf("NewMediaStore: %v", err)
+	}
+
+	hub := NewHub()
+	go hub.Run()
+
+	store := newTestStore(t)
+	srv := httptest.NewServer(Routes(Deps{
+		Hub:      hub,
+		Sessions: store,
+		Media:    media,
+		StaticFS: testStaticFS(),
+	}))
+	t.Cleanup(func() {
+		srv.Close()
+		_ = media.Close()
+		hub.Shutdown()
+		_ = db.Close()
+	})
+
+	sessionA := newSession(t, srv)
+	sessionB := newSession(t, srv)
+	data := pngBytes(t)
+
+	for i := 0; i < 2; i++ {
+		resp, body := upload(t, srv, sessionA, "file", data, "image/png")
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("sessionA upload %d status = %d, want 201 (%v)", i+1, resp.StatusCode, body)
+		}
+	}
+
+	resp, _ := upload(t, srv, sessionA, "file", data, "image/png")
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("flooded sessionA upload status = %d, want 429", resp.StatusCode)
+	}
+
+	// Another user's session must still be able to upload normally.
+	otherResp, body := upload(t, srv, sessionB, "file", data, "image/png")
+	if otherResp.StatusCode != http.StatusCreated {
+		t.Fatalf("sessionB upload status = %d, want 201 (%v)", otherResp.StatusCode, body)
+	}
+}
+
+func TestImageMessageTrimsContentWhitespace(t *testing.T) {
+	srv, _, _ := newTestServer(t)
+
+	owner := newSession(t, srv)
+	resp, body := upload(t, srv, owner, "file", pngBytes(t), "image/png")
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("upload failed: %v", body)
+	}
+
+	id := body["id"].(string)
+
+	conn := dialWith(t, srv, owner)
+	readUntil(t, conn, "snapshot")
+
+	payload := `{"type":"image","content":"  ` + id + `  "}`
+	if err := conn.WriteMessage(websocket.TextMessage, []byte(payload)); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	msg := readUntil(t, conn, "image")
+	if msg.Content != id {
+		t.Fatalf("image content = %q, want trimmed %q", msg.Content, id)
+	}
+}

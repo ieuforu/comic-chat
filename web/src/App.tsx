@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import * as stylex from "@stylexjs/stylex";
 
 import { Composer } from "./chat/components/Composer";
@@ -13,7 +13,14 @@ import { useChatScroll } from "./chat/hooks/useChatScroll";
 import { useComicFx } from "./chat/hooks/useComicFx";
 import { useChatSocket } from "./chat/hooks/useChatSocket";
 import { useHistoryPagination } from "./chat/hooks/useHistoryPagination";
-import { DRAFT_KEY, LOADED_BUILD_ID, TYPING_DEBOUNCE_MS, readDraft } from "./chat/constants";
+import {
+  DRAFT_KEY,
+  LOADED_BUILD_ID,
+  MAX_CHAT_RUNES,
+  TYPING_DEBOUNCE_MS,
+  TYPING_THROTTLE_MS,
+  readDraft,
+} from "./chat/constants";
 import { styles } from "./chat/styles";
 import type { EventMessage } from "./chat/types";
 
@@ -24,8 +31,15 @@ export default function App() {
   // 点击图片后全屏查看
   const [zoomed, setZoomed] = useState<string | null>(null);
   const typingTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastTypingSentRef = useRef(0);
   const inputRef = useRef(input);
   const uploadingRef = useRef(false);
+
+  useEffect(() => {
+    return () => {
+      if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
+    };
+  }, []);
 
   const {
     scrollRef,
@@ -76,6 +90,7 @@ export default function App() {
 
   const { effects, triggerFx } = useComicFx();
   const sessionID = user?.sessionId ?? "";
+  const closeLightbox = useCallback(() => setZoomed(null), []);
 
   const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const value = e.target.value;
@@ -92,17 +107,36 @@ export default function App() {
     // 用户开始输入时取消已经排队的刷新；否则会在他打字时 reload。
     cancelScheduledReload();
 
-    // 广播正在输入
-    sendTyping(true);
+    if (!value) {
+      if (typingTimeoutRef.current !== null) {
+        clearTimeout(typingTimeoutRef.current);
+        typingTimeoutRef.current = null;
+        lastTypingSentRef.current = 0;
+        sendTyping(false);
+      }
+
+      // 输入被清空（例如草稿删掉）时，如果服务端有新版本就立即刷新。
+      maybeReload();
+      return;
+    }
+
+    // 仅在空闲转输入或距上次广播满 1.5 秒时发正在输入，避免每次按键都广播。
+    const now = Date.now();
+    if (
+      typingTimeoutRef.current === null ||
+      now - lastTypingSentRef.current >= TYPING_THROTTLE_MS
+    ) {
+      lastTypingSentRef.current = now;
+      sendTyping(true);
+    }
 
     // 防抖：1.8秒没有新键入，广播停止输入
-    if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
+    if (typingTimeoutRef.current !== null) clearTimeout(typingTimeoutRef.current);
     typingTimeoutRef.current = setTimeout(() => {
+      typingTimeoutRef.current = null;
+      lastTypingSentRef.current = 0;
       sendTyping(false);
     }, TYPING_DEBOUNCE_MS);
-
-    // 输入被清空（例如草稿删掉）时，如果服务端有新版本就立即刷新。
-    maybeReload();
   };
 
   // 粘贴图片：读取剪贴板里的文件 → 上传 → 再发一条 image 消息
@@ -162,8 +196,17 @@ export default function App() {
     const content = input.trim();
     if (!content || !canSend()) return;
 
+    if ([...content].length > 500) {
+      showNotice(`单条消息最多 ${MAX_CHAT_RUNES} 字`);
+      return;
+    }
+
     // 立即解除输入状态
-    if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
+    if (typingTimeoutRef.current !== null) {
+      clearTimeout(typingTimeoutRef.current);
+      typingTimeoutRef.current = null;
+    }
+    lastTypingSentRef.current = 0;
 
     cancelScheduledReload();
 
@@ -228,7 +271,7 @@ export default function App() {
         />
 
         <FxOverlay effects={effects} />
-        <Lightbox src={zoomed} onClose={() => setZoomed(null)} />
+        <Lightbox src={zoomed} onClose={closeLightbox} />
 
         <Composer
           input={input}

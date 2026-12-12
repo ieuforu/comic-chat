@@ -64,6 +64,7 @@ export function Composer({
           <input
             {...stylex.props(styles.comicInput)}
             value={input}
+            maxLength={500}
             placeholder={`Say something, ${user ? `${user.emoji} ${user.name}` : "…"}...`}
             onChange={onInputChange}
             onPaste={onPaste}

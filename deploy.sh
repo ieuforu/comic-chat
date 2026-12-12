@@ -90,6 +90,7 @@ done
 if [ "${probe_ok}" = "0" ]; then
   echo "    /healthz did not return 'ok' after 20s (last: ${last})"
   echo "    check: ssh ${DEPLOY_HOST} journalctl -u ${DEPLOY_UNIT} -n 50"
+  exit 1
 fi
 
 step "done"

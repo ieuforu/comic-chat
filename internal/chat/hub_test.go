@@ -852,7 +852,133 @@ func newTestMedia(t *testing.T, store *SessionStore) *MediaStore {
 		t.Fatalf("NewMediaStore: %v", err)
 	}
 
-	t.Cleanup(func() { db.Close() })
+	t.Cleanup(func() {
+		_ = media.Close()
+		_ = db.Close()
+	})
 
 	return media
+}
+
+func TestChineseMessage300RunesSucceedsAndOver500ReturnsNotice(t *testing.T) {
+	srv, _, _ := newTestServer(t)
+	conn := dial(t, srv)
+
+	readUntil(t, conn, "snapshot")
+
+	// 300 Chinese runes = 900 UTF-8 bytes (> old 512-byte frame limit).
+	valid300 := strings.Repeat("漫", 300)
+	frame300, err := json.Marshal(EventMessage{Type: "chat", Content: valid300})
+	if err != nil {
+		t.Fatalf("marshal 300: %v", err)
+	}
+
+	if err := conn.WriteMessage(websocket.TextMessage, frame300); err != nil {
+		t.Fatalf("write 300-rune message: %v", err)
+	}
+
+	first := readUntil(t, conn, "chat")
+	if first.Content != valid300 {
+		t.Fatalf("got %d bytes, want 300-rune Chinese content", len(first.Content))
+	}
+
+	// >500 runes must return a notice without closing the WebSocket connection.
+	tooLong := strings.Repeat("画", maxChatRunes+50)
+	frameTooLong, err := json.Marshal(EventMessage{Type: "chat", Content: tooLong})
+	if err != nil {
+		t.Fatalf("marshal >500: %v", err)
+	}
+
+	if err := conn.WriteMessage(websocket.TextMessage, frameTooLong); err != nil {
+		t.Fatalf("write >500-rune message: %v", err)
+	}
+
+	notice := readUntil(t, conn, "notice")
+	if notice.Notice == "" {
+		t.Fatal("expected non-empty notice for >500-rune chat")
+	}
+
+	// Socket must remain healthy and sequence numbering must not have advanced for the dropped frame.
+	if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"chat","content":"still-alive"}`)); err != nil {
+		t.Fatalf("write follow-up: %v", err)
+	}
+
+	followUp := readUntil(t, conn, "chat")
+	if followUp.Content != "still-alive" {
+		t.Fatalf("follow-up content = %q, want still-alive", followUp.Content)
+	}
+
+	if followUp.Seq != first.Seq+1 {
+		t.Fatalf("follow-up seq = %d, want %d (dropped frame must not consume a seq)", followUp.Seq, first.Seq+1)
+	}
+}
+
+func TestTypingFloodDropsExcessSilently(t *testing.T) {
+	srv, _, _ := newTestServer(t)
+	alice := dial(t, srv)
+	bob := dial(t, srv)
+
+	readUntil(t, alice, "snapshot")
+	readUntil(t, bob, "snapshot")
+
+	for i := 0; i < typingBurst+20; i++ {
+		if err := alice.WriteMessage(websocket.TextMessage, []byte(`{"type":"typing","isTyping":true}`)); err != nil {
+			t.Fatalf("write typing %d: %v", i, err)
+		}
+	}
+
+	if err := alice.WriteMessage(websocket.TextMessage, []byte(`{"type":"chat","content":"marker"}`)); err != nil {
+		t.Fatalf("write marker: %v", err)
+	}
+
+	typingSeen := 0
+	for {
+		ev := readEvent(t, bob)
+		if ev.Type == "typing" {
+			typingSeen++
+		} else if ev.Type == "chat" && ev.Content == "marker" {
+			break
+		}
+	}
+
+	if typingSeen == 0 || typingSeen > typingBurst+1 {
+		t.Fatalf("bob saw %d typing events, want between 1 and %d", typingSeen, typingBurst+1)
+	}
+}
+
+func TestSlowClientEvictionSyncsCounts(t *testing.T) {
+	srv, hub, _ := newTestServer(t)
+	fast := dial(t, srv)
+	readUntil(t, fast, "snapshot")
+
+	// Register a stalled client with a 2-slot buffer (enough for snapshot + presence
+	// on connect, so eviction happens during chat broadcast) and no writer draining it.
+	slow := &Client{
+		hub:       hub,
+		send:      make(chan []byte, 2),
+		profile:   Profile{SessionID: "stalled-session-0123456789abcdef"},
+		sessionID: "stalled-session-0123456789abcdef",
+	}
+	hub.register <- slow
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && hub.ConnectionCount() < 2 {
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	if hub.ConnectionCount() != 2 || hub.UserCount() != 2 {
+		t.Fatalf("counts before eviction = %d/%d, want 2/2", hub.ConnectionCount(), hub.UserCount())
+	}
+
+	// Overflow slow.send so broadcast evicts it without unregister ever running.
+	for i := 0; i < 4; i++ {
+		if err := fast.WriteMessage(websocket.TextMessage, []byte(`{"type":"chat","content":"fill"}`)); err != nil {
+			t.Fatalf("write %d: %v", i, err)
+		}
+		readUntil(t, fast, "chat")
+	}
+
+	if hub.ConnectionCount() != 1 || hub.UserCount() != 1 {
+		t.Fatalf("counts after slow-client eviction = %d/%d, want 1/1", hub.ConnectionCount(), hub.UserCount())
+	}
 }

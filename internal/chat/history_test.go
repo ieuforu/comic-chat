@@ -442,3 +442,82 @@ func TestKindColumnMigrationOnOldDatabase(t *testing.T) {
 		t.Fatalf("legacy row type = %q, want chat", recent[0].Type)
 	}
 }
+
+func TestPeriodicRuntimePruneBoundsTableWithoutRestart(t *testing.T) {
+	const keep = 15
+	store, _ := newTestHistory(t, keep)
+	defer store.Close()
+
+	// Appending historyPruneEvery messages triggers periodic pruning inside run().
+	for i := uint64(1); i <= historyPruneEvery; i++ {
+		store.Append(msg(i, "runtime"))
+	}
+
+	if err := store.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	recent, maxSeq, err := store.LoadRecent(historyPruneEvery + 10)
+	if err != nil {
+		t.Fatalf("LoadRecent: %v", err)
+	}
+
+	if maxSeq != historyPruneEvery {
+		t.Fatalf("maxSeq = %d, want %d", maxSeq, historyPruneEvery)
+	}
+
+	if len(recent) != keep {
+		t.Fatalf("persisted rows = %d, want %d after runtime prune", len(recent), keep)
+	}
+
+	wantOldest := uint64(historyPruneEvery - keep + 1)
+	if recent[0].Seq != wantOldest {
+		t.Fatalf("oldest kept seq = %d, want %d", recent[0].Seq, wantOldest)
+	}
+}
+
+func TestDeleteImmediatelyAfterAppendDoesNotResurrectRow(t *testing.T) {
+	store, path := newTestHistory(t, 0)
+
+	for i := uint64(1); i <= 25; i++ {
+		store.Append(msg(i, "ephemeral"))
+		if err := store.Delete(i); err != nil {
+			t.Fatalf("Delete(%d): %v", i, err)
+		}
+	}
+
+	// Wait past historyFlushEvery so any stray timer batch would have landed.
+	time.Sleep(historyFlushEvery + 25*time.Millisecond)
+
+	if err := store.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	recent, _, err := store.LoadRecent(100)
+	if err != nil {
+		t.Fatalf("LoadRecent: %v", err)
+	}
+
+	if len(recent) != 0 {
+		t.Fatalf("expected 0 surviving messages, resurrected: %+v", recent)
+	}
+
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	reopened, err := OpenHistory(path, 0)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer reopened.Close()
+
+	recent, _, err = reopened.LoadRecent(100)
+	if err != nil {
+		t.Fatalf("LoadRecent after reopen: %v", err)
+	}
+
+	if len(recent) != 0 {
+		t.Fatalf("expected 0 messages after reopen, got %+v", recent)
+	}
+}

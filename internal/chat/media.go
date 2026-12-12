@@ -8,25 +8,75 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"mime/multipart"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"time"
+
+	"golang.org/x/time/rate"
 )
+
+type uploadBucket struct {
+	limiter  *rate.Limiter
+	lastSeen time.Time
+}
+
+// MediaOption configures optional limits on a MediaStore.
+type MediaOption func(*MediaStore)
+
+// WithMaxUploadBytes overrides the per-file byte limit.
+func WithMaxUploadBytes(bytes int64) MediaOption {
+	return func(s *MediaStore) {
+		if bytes > 0 {
+			s.maxBytes = bytes
+		}
+	}
+}
+
+// WithMaxTotalBytes overrides the total on-disk media directory byte quota.
+func WithMaxTotalBytes(bytes int64) MediaOption {
+	return func(s *MediaStore) {
+		if bytes >= 0 {
+			s.maxTotalBytes = bytes
+		}
+	}
+}
+
+// WithUploadRateLimit overrides the per-session upload rate limit.
+func WithUploadRateLimit(perSec float64, burst int) MediaOption {
+	return func(s *MediaStore) {
+		s.uploadPerSec = perSec
+		s.uploadBurst = burst
+	}
+}
 
 // MediaStore keeps uploaded images on disk and their metadata in SQLite.
 //
-// Images never travel over the WebSocket: every frame is capped at 512 bytes, and
-// pushing megabytes through the broadcast fan-out would defeat the whole design.
-// The client uploads over HTTP, gets an id back, and then sends a tiny `image`
-// message that references it.
+// Images never travel over the WebSocket: pushing megabytes through the broadcast
+// fan-out would defeat the whole design. The client uploads over HTTP, gets an id
+// back, and then sends a tiny `image` message that references it.
 type MediaStore struct {
 	db  *sql.DB
 	dir string
-	// maxBytes bounds a single upload; ttl bounds how long files are kept.
-	maxBytes int64
-	ttl      time.Duration
+	// maxBytes bounds a single upload; maxTotalBytes bounds the whole media
+	// directory; ttl bounds how long files are kept.
+	maxBytes      int64
+	maxTotalBytes int64
+	ttl           time.Duration
+
+	mu sync.Mutex
+
+	uploadMu     sync.Mutex
+	uploadPerSec float64
+	uploadBurst  int
+	uploaders    map[string]*uploadBucket
+
+	stop   chan struct{}
+	done   chan struct{}
+	closed sync.Once
 }
 
 // allowedMimes is an allowlist rather than a blocklist: image/svg+xml can carry
@@ -39,8 +89,14 @@ var allowedMimes = map[string]string{
 }
 
 const (
-	defaultMaxMediaBytes = 5 << 20 // 5 MB
-	defaultMediaTTL      = 7 * 24 * time.Hour
+	defaultMaxMediaBytes      = 5 << 20   // 5 MB per image
+	defaultMaxTotalMediaBytes = 256 << 20 // 256 MB total directory cap
+	defaultMediaTTL           = 7 * 24 * time.Hour
+
+	defaultUploadRatePerSec = 0.2 // 1 upload per 5s sustained
+	defaultUploadBurst      = 3
+	maxUploadBuckets        = 4096
+	uploadBucketIdleTTL     = 30 * time.Minute
 )
 
 // MediaError carries an HTTP status so handlers can translate it directly.
@@ -54,13 +110,22 @@ func (e *MediaError) Error() string { return e.Message }
 // NewMediaStore prepares the media table and directory. A missing directory is
 // created; a failure is returned so the caller can decide whether to run without
 // images.
-func NewMediaStore(db *sql.DB, dir string) (*MediaStore, error) {
+func NewMediaStore(db *sql.DB, dir string, opts ...MediaOption) (*MediaStore, error) {
 	maxBytes := int64(defaultMaxMediaBytes)
 	if raw := os.Getenv("MEDIA_MAX_MB"); raw != "" {
 		if mb, err := strconv.Atoi(raw); err == nil && mb > 0 {
 			maxBytes = int64(mb) << 20
 		} else {
 			log.Printf("警告: MEDIA_MAX_MB=%q 无效，使用 %d MB", raw, defaultMaxMediaBytes>>20)
+		}
+	}
+
+	maxTotalBytes := int64(defaultMaxTotalMediaBytes)
+	if raw := os.Getenv("MEDIA_MAX_TOTAL_MB"); raw != "" {
+		if mb, err := strconv.Atoi(raw); err == nil && mb > 0 {
+			maxTotalBytes = int64(mb) << 20
+		} else {
+			log.Printf("警告: MEDIA_MAX_TOTAL_MB=%q 无效，使用 %d MB", raw, defaultMaxTotalMediaBytes>>20)
 		}
 	}
 
@@ -78,6 +143,7 @@ func NewMediaStore(db *sql.DB, dir string) (*MediaStore, error) {
 	}
 
 	if _, err := db.Exec(`
+		PRAGMA busy_timeout = 5000;
 		CREATE TABLE IF NOT EXISTS media (
 			id         TEXT PRIMARY KEY,
 			session_id TEXT    NOT NULL,
@@ -90,12 +156,29 @@ func NewMediaStore(db *sql.DB, dir string) (*MediaStore, error) {
 		return nil, fmt.Errorf("创建 media 表: %w", err)
 	}
 
-	store := &MediaStore{db: db, dir: dir, maxBytes: maxBytes, ttl: ttl}
+	store := &MediaStore{
+		db:            db,
+		dir:           dir,
+		maxBytes:      maxBytes,
+		maxTotalBytes: maxTotalBytes,
+		ttl:           ttl,
+		uploadPerSec:  defaultUploadRatePerSec,
+		uploadBurst:   defaultUploadBurst,
+		uploaders:     make(map[string]*uploadBucket),
+		stop:          make(chan struct{}),
+		done:          make(chan struct{}),
+	}
+
+	for _, opt := range opts {
+		if opt != nil {
+			opt(store)
+		}
+	}
 
 	if removed, err := store.Prune(); err != nil {
 		log.Printf("警告: 清理过期图片失败: %v", err)
 	} else if removed > 0 {
-		log.Printf("已清理 %d 张过期图片（保留 %d 天）", removed, int(ttl.Hours()/24))
+		log.Printf("已清理 %d 张过期或超额图片（保留 %d 天）", removed, int(store.ttl.Hours()/24))
 	}
 
 	go store.pruneLoop()
@@ -103,43 +186,124 @@ func NewMediaStore(db *sql.DB, dir string) (*MediaStore, error) {
 	return store, nil
 }
 
+// Close stops the background cleanup goroutine. Safe to call multiple times;
+// the underlying *sql.DB is owned and closed by HistoryStore.
+func (s *MediaStore) Close() error {
+	s.closed.Do(func() { close(s.stop) })
+	<-s.done
+
+	return nil
+}
+
 // MaxBytes is the per-upload limit, for the handler's request cap.
 func (s *MediaStore) MaxBytes() int64 { return s.maxBytes }
+
+// MaxTotalBytes is the directory-wide quota across all stored media files.
+func (s *MediaStore) MaxTotalBytes() int64 { return s.maxTotalBytes }
 
 // MaxMB and TTLDays are for the startup log line.
 func (s *MediaStore) MaxMB() int64 { return s.maxBytes >> 20 }
 
 func (s *MediaStore) TTLDays() int { return int(s.ttl.Hours() / 24) }
 
-// Save validates and stores one uploaded image. It sniffs the content instead of
-// trusting the multipart content type.
-func (s *MediaStore) Save(sessionID string, r io.Reader) (string, string, int64, error) {
-	// Read one byte past the cap so an oversized upload is detected rather than
-	// silently truncated.
-	limited := io.LimitReader(r, s.maxBytes+1)
+// AllowUpload enforces the per-session upload token bucket.
+func (s *MediaStore) AllowUpload(sessionID string) bool {
+	if s.uploadPerSec <= 0 || s.uploadBurst <= 0 {
+		return true
+	}
 
-	data, err := io.ReadAll(limited)
-	if err != nil {
+	now := time.Now()
+
+	s.uploadMu.Lock()
+	defer s.uploadMu.Unlock()
+
+	bucket, ok := s.uploaders[sessionID]
+	if !ok {
+		if len(s.uploaders) >= maxUploadBuckets {
+			s.evictUploadBucketLocked(now)
+		}
+
+		bucket = &uploadBucket{
+			limiter: rate.NewLimiter(rate.Limit(s.uploadPerSec), s.uploadBurst),
+		}
+		s.uploaders[sessionID] = bucket
+	}
+
+	bucket.lastSeen = now
+
+	return bucket.limiter.Allow()
+}
+
+func (s *MediaStore) evictUploadBucketLocked(now time.Time) {
+	var (
+		oldestKey  string
+		oldestTime time.Time
+	)
+
+	for k, b := range s.uploaders {
+		if now.Sub(b.lastSeen) > uploadBucketIdleTTL {
+			delete(s.uploaders, k)
+			continue
+		}
+
+		if oldestKey == "" || b.lastSeen.Before(oldestTime) {
+			oldestKey = k
+			oldestTime = b.lastSeen
+		}
+	}
+
+	if len(s.uploaders) >= maxUploadBuckets && oldestKey != "" {
+		delete(s.uploaders, oldestKey)
+	}
+}
+
+func (s *MediaStore) sweepUploadBuckets() {
+	now := time.Now()
+
+	s.uploadMu.Lock()
+	for k, b := range s.uploaders {
+		if now.Sub(b.lastSeen) > uploadBucketIdleTTL {
+			delete(s.uploaders, k)
+		}
+	}
+	s.uploadMu.Unlock()
+}
+
+func (s *MediaStore) maxBytesMessage() string {
+	if mb := s.maxBytes >> 20; mb > 0 {
+		return fmt.Sprintf("图片不能超过 %d MB", mb)
+	}
+
+	return fmt.Sprintf("图片不能超过 %d B", s.maxBytes)
+}
+
+// Save validates and stores one uploaded image by streaming directly to a temp
+// file on disk. It sniffs the first 512 bytes instead of trusting the multipart
+// content type and prunes oldest stored images when the total byte quota is full.
+func (s *MediaStore) Save(sessionID string, r io.Reader) (string, string, int64, error) {
+	var head [512]byte
+
+	n, headErr := io.ReadFull(r, head[:])
+	if headErr != nil && !errors.Is(headErr, io.EOF) && !errors.Is(headErr, io.ErrUnexpectedEOF) {
+		var maxErr *http.MaxBytesError
+		if errors.As(headErr, &maxErr) {
+			return "", "", 0, &MediaError{Status: http.StatusRequestEntityTooLarge, Message: s.maxBytesMessage()}
+		}
+
 		return "", "", 0, &MediaError{Status: http.StatusBadRequest, Message: "读取上传内容失败"}
 	}
 
-	size := int64(len(data))
-
-	if size == 0 {
+	if n == 0 {
 		return "", "", 0, &MediaError{Status: http.StatusBadRequest, Message: "空文件"}
 	}
 
-	if size > s.maxBytes {
-		return "", "", 0, &MediaError{
-			Status:  http.StatusRequestEntityTooLarge,
-			Message: fmt.Sprintf("图片不能超过 %d MB", s.maxBytes>>20),
-		}
+	if int64(n) > s.maxBytes {
+		return "", "", 0, &MediaError{Status: http.StatusRequestEntityTooLarge, Message: s.maxBytesMessage()}
 	}
 
 	// Sniff the bytes instead of trusting the multipart content type: a script
 	// renamed to .png still sniffs as text.
-	sniffLen := min(len(data), 512)
-	detected := http.DetectContentType(data[:sniffLen])
+	detected := http.DetectContentType(head[:n])
 
 	ext, ok := allowedMimes[detected]
 	if !ok {
@@ -157,12 +321,62 @@ func (s *MediaStore) Save(sessionID string, r io.Reader) (string, string, int64,
 	path := filepath.Join(s.dir, id+ext)
 	tmp := path + ".tmp"
 
-	if err := os.WriteFile(tmp, data, 0o640); err != nil {
+	tmpFile, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o640)
+	if err != nil {
+		return "", "", 0, fmt.Errorf("创建临时图片失败: %w", err)
+	}
+
+	cleanupTmp := func() {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmp)
+	}
+
+	if _, err := tmpFile.Write(head[:n]); err != nil {
+		cleanupTmp()
 		return "", "", 0, fmt.Errorf("写入图片失败: %w", err)
 	}
 
+	// Read at most one byte past maxBytes so oversized uploads fail fast without
+	// buffering the whole file in memory.
+	remainingCap := s.maxBytes - int64(n) + 1
+	more, copyErr := io.Copy(tmpFile, io.LimitReader(r, remainingCap))
+	if copyErr != nil {
+		cleanupTmp()
+
+		var maxErr *http.MaxBytesError
+		if errors.As(copyErr, &maxErr) {
+			return "", "", 0, &MediaError{Status: http.StatusRequestEntityTooLarge, Message: s.maxBytesMessage()}
+		}
+
+		return "", "", 0, &MediaError{Status: http.StatusBadRequest, Message: "读取上传内容失败"}
+	}
+
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return "", "", 0, fmt.Errorf("关闭临时图片失败: %w", err)
+	}
+
+	size := int64(n) + more
+	if size > s.maxBytes {
+		_ = os.Remove(tmp)
+		return "", "", 0, &MediaError{Status: http.StatusRequestEntityTooLarge, Message: s.maxBytesMessage()}
+	}
+
+	if s.maxTotalBytes > 0 && size > s.maxTotalBytes {
+		_ = os.Remove(tmp)
+		return "", "", 0, &MediaError{Status: http.StatusRequestEntityTooLarge, Message: "图片超过存储配额"}
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if _, err := s.pruneToQuotaLocked(size); err != nil {
+		_ = os.Remove(tmp)
+		return "", "", 0, fmt.Errorf("清理超额图片失败: %w", err)
+	}
+
 	if err := os.Rename(tmp, path); err != nil {
-		os.Remove(tmp) //nolint:errcheck // best effort
+		_ = os.Remove(tmp)
 		return "", "", 0, fmt.Errorf("落盘图片失败: %w", err)
 	}
 
@@ -170,7 +384,7 @@ func (s *MediaStore) Save(sessionID string, r io.Reader) (string, string, int64,
 		`INSERT INTO media (id, session_id, mime, size, created_at) VALUES (?, ?, ?, ?, ?)`,
 		id, sessionID, detected, size, time.Now().UnixMilli(),
 	); err != nil {
-		os.Remove(path) //nolint:errcheck // best effort
+		_ = os.Remove(path)
 		return "", "", 0, fmt.Errorf("记录图片失败: %w", err)
 	}
 
@@ -228,6 +442,9 @@ func (s *MediaStore) Delete(id string) error {
 		return nil
 	}
 
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	var mime string
 	err := s.db.QueryRow(`SELECT mime FROM media WHERE id = ?`, id).Scan(&mime)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -244,9 +461,14 @@ func (s *MediaStore) Delete(id string) error {
 	return err
 }
 
-// Prune deletes files and rows past the TTL. Chat text is kept forever; only the
-// binaries age out, which is what keeps a small disk from filling up.
+// Prune deletes files and rows past the TTL or exceeding the directory byte cap.
+// Chat text is kept; only the binaries age out, keeping a small disk bounded.
 func (s *MediaStore) Prune() (int, error) {
+	s.sweepUploadBuckets()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	cutoff := time.Now().Add(-s.ttl).UnixMilli()
 
 	rows, err := s.db.Query(`SELECT id, mime FROM media WHERE created_at < ?`, cutoff)
@@ -285,6 +507,96 @@ func (s *MediaStore) Prune() (int, error) {
 		}
 	}
 
+	quotaRemoved, err := s.pruneToQuotaLocked(0)
+	if err != nil {
+		return len(victims), err
+	}
+
+	return len(victims) + quotaRemoved, nil
+}
+
+// pruneToQuotaLocked deletes the oldest stored images until current stored bytes
+// plus incoming fit within s.maxTotalBytes. Caller must hold s.mu.
+func (s *MediaStore) pruneToQuotaLocked(incoming int64) (int, error) {
+	if s.maxTotalBytes <= 0 {
+		return 0, nil
+	}
+
+	var total int64
+	if err := s.db.QueryRow(`SELECT COALESCE(SUM(size), 0) FROM media`).Scan(&total); err != nil {
+		return 0, err
+	}
+
+	if total+incoming <= s.maxTotalBytes {
+		return 0, nil
+	}
+
+	excess := (total + incoming) - s.maxTotalBytes
+
+	rows, err := s.db.Query(`SELECT id, mime, size FROM media ORDER BY created_at ASC, rowid ASC`)
+	if err != nil {
+		return 0, err
+	}
+
+	type quotaVictim struct {
+		id   string
+		mime string
+		size int64
+	}
+
+	var (
+		victims []quotaVictim
+		freed   int64
+	)
+
+	for rows.Next() && freed < excess {
+		var v quotaVictim
+		if err := rows.Scan(&v.id, &v.mime, &v.size); err != nil {
+			rows.Close()
+			return 0, err
+		}
+
+		victims = append(victims, v)
+		freed += v.size
+	}
+
+	rows.Close()
+
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+
+	if len(victims) == 0 {
+		return 0, nil
+	}
+
+	for _, v := range victims {
+		os.Remove(filepath.Join(s.dir, v.id+allowedMimes[v.mime])) //nolint:errcheck // best effort
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+
+	stmt, err := tx.Prepare(`DELETE FROM media WHERE id = ?`)
+	if err != nil {
+		tx.Rollback() //nolint:errcheck
+		return 0, err
+	}
+	defer stmt.Close()
+
+	for _, v := range victims {
+		if _, err := stmt.Exec(v.id); err != nil {
+			tx.Rollback() //nolint:errcheck
+			return 0, err
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+
 	return len(victims), nil
 }
 
@@ -293,14 +605,21 @@ func (s *MediaStore) expired(createdAtMillis int64) bool {
 }
 
 func (s *MediaStore) pruneLoop() {
+	defer close(s.done)
+
 	ticker := time.NewTicker(time.Hour)
 	defer ticker.Stop()
 
-	for range ticker.C {
-		if removed, err := s.Prune(); err != nil {
-			log.Printf("警告: 清理过期图片失败: %v", err)
-		} else if removed > 0 {
-			log.Printf("已清理 %d 张过期图片", removed)
+	for {
+		select {
+		case <-s.stop:
+			return
+		case <-ticker.C:
+			if removed, err := s.Prune(); err != nil {
+				log.Printf("警告: 清理过期图片失败: %v", err)
+			} else if removed > 0 {
+				log.Printf("已清理 %d 张过期图片", removed)
+			}
 		}
 	}
 }
@@ -341,18 +660,55 @@ func mediaRoutes(mux *http.ServeMux, media *MediaStore, sessions *SessionStore) 
 			return
 		}
 
-		// Cap the whole request: multipart framing adds a little on top of the file.
-		r.Body = http.MaxBytesReader(w, r.Body, media.MaxBytes()+1<<20)
+		if !media.AllowUpload(profile.SessionID) {
+			w.Header().Set("Retry-After", "5")
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "上传太频繁，请稍后再试"})
 
-		file, _, err := r.FormFile("file")
+			return
+		}
+
+		// Cap the whole request: multipart framing adds only a small header around the file.
+		r.Body = http.MaxBytesReader(w, r.Body, media.MaxBytes()+(64<<10))
+
+		mr, err := r.MultipartReader()
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "缺少 file 字段"})
 
 			return
 		}
-		defer file.Close()
 
-		id, mime, size, err := media.Save(profile.SessionID, file)
+		var filePart *multipart.Part
+		for {
+			part, partErr := mr.NextPart()
+			if errors.Is(partErr, io.EOF) {
+				break
+			}
+			if partErr != nil {
+				var maxErr *http.MaxBytesError
+				if errors.As(partErr, &maxErr) {
+					writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": media.maxBytesMessage()})
+					return
+				}
+
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "读取上传内容失败"})
+				return
+			}
+
+			if part.FormName() == "file" {
+				filePart = part
+				break
+			}
+			_ = part.Close()
+		}
+
+		if filePart == nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "缺少 file 字段"})
+
+			return
+		}
+		defer filePart.Close()
+
+		id, mime, size, err := media.Save(profile.SessionID, filePart)
 		if err != nil {
 			var mediaErr *MediaError
 			if errors.As(err, &mediaErr) {

@@ -26,6 +26,8 @@ export const SCROLL_NEAR_BOTTOM = 80;
 // content-visibility 虚拟化，避免 intrinsic-size 估算让最新气泡被截掉。
 export const ALWAYS_RENDER_RECENT = 20;
 
+export const MAX_CHAT_RUNES = 500;
+export const TYPING_THROTTLE_MS = 1500;
 export const TYPING_DEBOUNCE_MS = 1800;
 export const RELOAD_DELAY_MS = 900;
 export const PROGRAMMATIC_SCROLL_TIMEOUT_MS = 800;
