@@ -45,7 +45,7 @@ check:
 	go test -race -count=1 ./...
 	@# React hooks rules catch the class of bug that caused an infinite reconnect
 	@# loop: an effect that writes state listed in its own dependency array.
-	cd web && ./node_modules/.bin/oxlint
+	cd web && ./node_modules/.bin/oxlint && node --experimental-strip-types --test test/*.test.ts
 
 loadtest:
 	go run ./cmd/loadtest -conns 300 -rate 2 -duration 10s -rampup 5s

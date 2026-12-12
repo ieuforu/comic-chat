@@ -191,3 +191,58 @@ func TestBurstIsAllowedInFull(t *testing.T) {
 		t.Fatalf("a full burst must not be limited, count = %d", hub.RateLimitedCount())
 	}
 }
+
+// Replaying a single owned image id over WebSocket must be rate limited identically
+// to chat messages so one upload cannot flood the room or evict persisted history.
+func TestRateLimitEnforceModeDropsImageFlood(t *testing.T) {
+	srv, hub, _ := newTestServer(t)
+
+	hub.SetRateLimit(RateConfig{Mode: RateModeEnforce, PerSec: 0.001, Burst: 2})
+
+	cookie := newSession(t, srv)
+	resp, body := upload(t, srv, cookie, "file", pngBytes(t), "image/png")
+	if resp.StatusCode != 201 {
+		t.Fatalf("upload status = %d, want 201 (%v)", resp.StatusCode, body)
+	}
+
+	id := body["id"].(string)
+	conn := dialWith(t, srv, cookie)
+	readUntil(t, conn, "snapshot")
+
+	frame := `{"type":"image","content":"` + id + `"}`
+	for i := 0; i < 5; i++ {
+		if err := conn.WriteMessage(1, []byte(frame)); err != nil {
+			t.Fatalf("write %d: %v", i, err)
+		}
+	}
+
+	images, notices := 0, 0
+	for i := 0; i < 12 && (images < 2 || notices < 3); i++ {
+		msg := readEvent(t, conn)
+
+		switch msg.Type {
+		case "image":
+			images++
+		case "notice":
+			notices++
+			if msg.Notice == "" {
+				t.Fatal("notice carried no text")
+			}
+		case "presence", "typing":
+		default:
+			t.Fatalf("unexpected event %+v", msg)
+		}
+	}
+
+	if images != 2 {
+		t.Fatalf("delivered %d image messages, want 2 (the burst)", images)
+	}
+
+	if notices != 3 {
+		t.Fatalf("got %d notices, want 3 (one per dropped image message)", notices)
+	}
+
+	if got := hub.RateLimitedCount(); got != 3 {
+		t.Fatalf("rate limited count = %d, want 3", got)
+	}
+}

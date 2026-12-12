@@ -317,15 +317,15 @@ func (h *Hub) syncCounts() {
 
 // historySinceLocked returns what a connecting client still needs.
 //
-// since == 0 means "new client": send the last maxHistory messages. Otherwise send
-// only messages newer than since, and report truncation when the requested range
-// has already been evicted, so the client knows a gap is possible instead of
-// assuming it is up to date.
-func (h *Hub) historySinceLocked(since uint64) ([]EventMessage, bool) {
+// since == 0 (or ahead of currentSeq after a server sequence reset) means send the
+// last maxHistory messages. Otherwise send only messages newer than since, and
+// report truncation when the requested range has already been evicted, so the
+// client knows a gap is possible instead of assuming it is up to date.
+func (h *Hub) historySinceLocked(since, currentSeq uint64) ([]EventMessage, bool) {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 
-	if since == 0 {
+	if since == 0 || since > currentSeq {
 		out := make([]EventMessage, len(h.history))
 		copy(out, h.history)
 
@@ -345,9 +345,117 @@ func (h *Hub) historySinceLocked(since uint64) ([]EventMessage, bool) {
 		}
 	}
 
-	truncated := oldest > since+1 && since < oldest
+	truncated := oldest > since && oldest-since > 1
 
 	return out, truncated
+}
+
+func (h *Hub) applyDelete(seq uint64) {
+	h.mu.Lock()
+	for i := range h.history {
+		if h.history[i].Seq == seq {
+			h.history = append(h.history[:i], h.history[i+1:]...)
+			break
+		}
+	}
+	h.mu.Unlock()
+
+	if deleter, ok := h.sink.(interface{ Delete(uint64) error }); ok {
+		if err := deleter.Delete(seq); err != nil {
+			log.Printf("警告: 删除历史消息失败: %v", err)
+		}
+	}
+}
+
+func (h *Hub) recordBroadcast(rawMessage []byte) []byte {
+	var msg EventMessage
+	if err := json.Unmarshal(rawMessage, &msg); err == nil {
+		// 仅有 chat 和 image 消息才入内存历史记录，typing 消息直接穿透广播
+		if msg.Type == "chat" || msg.Type == "image" {
+			// Sequence numbers are assigned here, in the single goroutine that
+			// owns the history, so ordering is global and stable.
+			h.seq++
+			msg.Seq = h.seq
+
+			if encoded, err := json.Marshal(msg); err == nil {
+				rawMessage = encoded
+			}
+
+			h.mu.Lock()
+			if len(h.history) >= maxHistory {
+				h.history = h.history[1:]
+			}
+			h.history = append(h.history, msg)
+			h.mu.Unlock()
+
+			if h.sink != nil {
+				h.sink.Append(msg)
+			}
+		}
+	}
+
+	return rawMessage
+}
+
+func (h *Hub) profileEvents(update profileUpdate) []EventMessage {
+	resolve, ok := h.senderResolver.Load().(func(string) string)
+	if !ok || resolve == nil || len(update.prefix) >= 32 {
+		name := update.display
+		if ok && resolve != nil && len(update.prefix) >= 32 {
+			if resolved := resolve(update.prefix); resolved != "" {
+				name = resolved
+			}
+		}
+
+		return []EventMessage{{
+			Type:     "profile",
+			ClientId: update.prefix,
+			Name:     name,
+		}}
+	}
+
+	seen := make(map[string]struct{})
+	var sessionIDs []string
+
+	for client := range h.clients {
+		if client.sessionID != "" && strings.HasPrefix(client.sessionID, update.prefix) {
+			if _, exists := seen[client.sessionID]; !exists {
+				seen[client.sessionID] = struct{}{}
+				sessionIDs = append(sessionIDs, client.sessionID)
+			}
+		}
+	}
+
+	h.mu.RLock()
+	for i := range h.history {
+		sid := h.history[i].ClientId
+		if sid != "" && strings.HasPrefix(sid, update.prefix) {
+			if _, exists := seen[sid]; !exists {
+				seen[sid] = struct{}{}
+				sessionIDs = append(sessionIDs, sid)
+			}
+		}
+	}
+	h.mu.RUnlock()
+
+	if len(sessionIDs) == 0 {
+		return []EventMessage{{
+			Type:     "profile",
+			ClientId: update.prefix,
+			Name:     update.display,
+		}}
+	}
+
+	events := make([]EventMessage, 0, len(sessionIDs))
+	for _, sid := range sessionIDs {
+		events = append(events, EventMessage{
+			Type:     "profile",
+			ClientId: sid,
+			Name:     resolve(sid),
+		})
+	}
+
+	return events
 }
 
 func (h *Hub) broadcastPresence() {
@@ -389,6 +497,26 @@ func (h *Hub) Run() {
 			}
 			h.syncCounts()
 
+		drainBroadcasts:
+			for {
+				select {
+				case rawMessage := <-h.broadcast:
+					h.recordBroadcast(rawMessage)
+				default:
+					break drainBroadcasts
+				}
+			}
+
+		drainDeletes:
+			for {
+				select {
+				case seq := <-h.deletes:
+					h.applyDelete(seq)
+				default:
+					break drainDeletes
+				}
+			}
+
 			if h.sink != nil {
 				if err := h.sink.Close(); err != nil {
 					log.Printf("警告: 关闭历史存储失败: %v", err)
@@ -405,7 +533,7 @@ func (h *Hub) Run() {
 
 			// historySinceLocked takes the read lock itself; Online counts people
 			// (not sockets) so a reconnect from a second tab does not inflate it.
-			historyCopy, truncated := h.historySinceLocked(client.since)
+			historyCopy, truncated := h.historySinceLocked(client.since, h.seq)
 			h.resolveSenders(historyCopy)
 
 			profile := client.currentProfile()
@@ -443,20 +571,7 @@ func (h *Hub) Run() {
 			}
 
 		case seq := <-h.deletes:
-			h.mu.Lock()
-			for i := range h.history {
-				if h.history[i].Seq == seq {
-					h.history = append(h.history[:i], h.history[i+1:]...)
-					break
-				}
-			}
-			h.mu.Unlock()
-
-			if deleter, ok := h.sink.(interface{ Delete(uint64) error }); ok {
-				if err := deleter.Delete(seq); err != nil {
-					log.Printf("警告: 删除历史消息失败: %v", err)
-				}
-			}
+			h.applyDelete(seq)
 
 			if payload, err := json.Marshal(EventMessage{Type: "delete", Seq: seq}); err == nil {
 				for client := range h.clients {
@@ -468,48 +583,22 @@ func (h *Hub) Run() {
 			}
 
 		case update := <-h.profiles:
-			payload, err := json.Marshal(EventMessage{
-				Type:     "profile",
-				ClientId: update.prefix,
-				Name:     update.display,
-			})
-			if err != nil {
-				continue
-			}
+			for _, ev := range h.profileEvents(update) {
+				payload, err := json.Marshal(ev)
+				if err != nil {
+					continue
+				}
 
-			for client := range h.clients {
-				select {
-				case client.send <- payload:
-				default:
+				for client := range h.clients {
+					select {
+					case client.send <- payload:
+					default:
+					}
 				}
 			}
 
 		case rawMessage := <-h.broadcast:
-			var msg EventMessage
-			if err := json.Unmarshal(rawMessage, &msg); err == nil {
-				// 仅有 chat 消息才入内存历史记录，typing 消息直接穿透广播
-				if msg.Type == "chat" || msg.Type == "image" {
-					// Sequence numbers are assigned here, in the single goroutine that
-					// owns the history, so ordering is global and stable.
-					h.seq++
-					msg.Seq = h.seq
-
-					if encoded, err := json.Marshal(msg); err == nil {
-						rawMessage = encoded
-					}
-
-					h.mu.Lock()
-					if len(h.history) >= maxHistory {
-						h.history = h.history[1:]
-					}
-					h.history = append(h.history, msg)
-					h.mu.Unlock()
-
-					if h.sink != nil {
-						h.sink.Append(msg)
-					}
-				}
-			}
+			rawMessage = h.recordBroadcast(rawMessage)
 
 			// 广播给所有客户端
 			evicted := false
@@ -609,9 +698,9 @@ func (c *Client) readPump() {
 			continue
 		}
 
-		// Rate limiting only applies to chat: typing is inherently chatty and is
-		// already debounced by the client.
-		if event.Type == "chat" && c.limiter != nil && !c.limiter.Allow() {
+		// Rate limiting applies to persisted messages (chat and image): typing is
+		// inherently chatty and has its own silent limiter above.
+		if (event.Type == "chat" || event.Type == "image") && c.limiter != nil && !c.limiter.Allow() {
 			c.hub.rateLimited.Add(1)
 			h := c.hub
 
@@ -632,7 +721,11 @@ func (c *Client) readPump() {
 			}
 
 			// log mode: deliver as usual, the counter is the point.
-			log.Printf("限流观察: 会话 %s 超过 %.1f 条/秒（仅记录，未拦截）", c.profile.SessionID[:6], h.RateLimit().PerSec)
+			prefix := c.profile.SessionID
+			if len(prefix) > 6 {
+				prefix = prefix[:6]
+			}
+			log.Printf("限流观察: 会话 %s 超过 %.1f 条/秒（仅记录，未拦截）", prefix, h.RateLimit().PerSec)
 		}
 
 		// Identity is overwritten from the session, never taken from the payload:

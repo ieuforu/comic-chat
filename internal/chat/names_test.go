@@ -2,6 +2,7 @@ package chat
 
 import (
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -270,4 +271,83 @@ func TestRenameAppliesToExistingConnection(t *testing.T) {
 	if !strings.Contains(second.Sender, "李四") {
 		t.Fatalf("sender after rename = %q, want it to contain 李四", second.Sender)
 	}
+}
+
+func TestNameOverrideExactEmojiRemovalAndFullIDIsolation(t *testing.T) {
+	hub := NewHub()
+	store := newTestStore(t)
+	hub.SetSenderResolver(store.DisplayName)
+	store.OnNamesChanged(hub.BroadcastProfile)
+	go hub.Run()
+
+	srv := newServerWithStoreForNamesTest(t, hub, store)
+	t.Cleanup(func() {
+		hub.Shutdown()
+		srv.Close()
+	})
+
+	// Pick a 32-char session whose 5-char prefix hashes to a different hero role,
+	// proving prefix renames resolve the session's real emoji rather than hashing the prefix.
+	sessionID := "07444cf7df367f8e9c517a7584405f91"
+	if roleIndexFor(sessionID) == roleIndexFor(sessionID[:5]) {
+		sessionID = "07444000000000000000000000000001"
+	}
+	if roleIndexFor(sessionID) == roleIndexFor(sessionID[:5]) {
+		t.Fatalf("test precondition failed: prefix and full session hashed to same role")
+	}
+
+	defaultDisplay := store.profileFor(sessionID).Display()
+
+	conn := dialWith(t, srv, &http.Cookie{Name: sessionCookie, Value: store.sign(sessionID)})
+	readUntil(t, conn, "snapshot")
+
+	namesDir := filepath.Dir(store.names.path)
+	store.names.interval = 0
+
+	// 1. Prefix rename must broadcast the connected session's true emoji + new name.
+	writeNames(t, namesDir, `{"names": {"07444": "李四"}}`)
+	_ = store.DisplayName(sessionID)
+
+	renamed := readUntil(t, conn, "profile")
+	wantRenamed := store.profileFor(sessionID).Display()
+	if renamed.Name != wantRenamed {
+		t.Fatalf("renamed profile = %q, want %q (exact session emoji)", renamed.Name, wantRenamed)
+	}
+	if !strings.HasPrefix(sessionID, renamed.ClientId) {
+		t.Fatalf("renamed clientId = %q, does not match session %q", renamed.ClientId, sessionID)
+	}
+
+	// 2. Removing the override from names.json must notify clients and restore the default display.
+	writeNames(t, namesDir, `{"names": {}}`)
+	_ = store.DisplayName(sessionID)
+
+	restored := readUntil(t, conn, "profile")
+	if restored.Name != defaultDisplay {
+		t.Fatalf("restored profile = %q, want default %q", restored.Name, defaultDisplay)
+	}
+
+	// 3. A 32-char full session ID override must broadcast the full 32-char clientId,
+	// not a 5-char prefix that would rename sibling sessions sharing that prefix.
+	fullTarget := "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+	sibling := "a1b2cfffffffffffffffffffffffffff"
+	writeNames(t, namesDir, `{"names": {"`+fullTarget+`": "王五"}}`)
+	_ = store.DisplayName(fullTarget)
+
+	fullEv := readUntil(t, conn, "profile")
+	if fullEv.ClientId != fullTarget {
+		t.Fatalf("full-id profile clientId = %q, want full 32-char %q", fullEv.ClientId, fullTarget)
+	}
+	if strings.HasPrefix(sibling, fullEv.ClientId) {
+		t.Fatalf("full-id broadcast %q leaked onto sibling %q", fullEv.ClientId, sibling)
+	}
+}
+
+func newServerWithStoreForNamesTest(t *testing.T, hub *Hub, store *SessionStore) *httptest.Server {
+	t.Helper()
+
+	return httptest.NewServer(Routes(Deps{
+		Hub:      hub,
+		Sessions: store,
+		StaticFS: testStaticFS(),
+	}))
 }

@@ -2,7 +2,9 @@ package chat
 
 import (
 	"database/sql"
+	"encoding/json"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
@@ -519,5 +521,89 @@ func TestDeleteImmediatelyAfterAppendDoesNotResurrectRow(t *testing.T) {
 
 	if len(recent) != 0 {
 		t.Fatalf("expected 0 messages after reopen, got %+v", recent)
+	}
+}
+
+func TestShutdownDrainsQueuedBroadcastsAndDeletes(t *testing.T) {
+	store, path := newTestHistory(t, 0)
+
+	// Persist seq=1 beforehand so a queued hub.Delete(1) at shutdown must remove it from SQLite.
+	store.Append(msg(1, "moderated-before-shutdown"))
+	if err := store.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	restored, lastSeq, err := store.LoadRecent(RestoreLimit)
+	if err != nil {
+		t.Fatalf("LoadRecent: %v", err)
+	}
+
+	hub := NewHub()
+	hub.Restore(restored, lastSeq)
+	hub.SetHistorySink(store)
+
+	// Enqueue accepted chat broadcasts and an admin delete, then close stop BEFORE Run
+	// enters its select loop so <-hub.stop is immediately ready on iteration 1.
+	for _, content := range []string{"queued-1", "queued-2"} {
+		raw, err := json.Marshal(EventMessage{
+			Type:     "chat",
+			ClientId: "session-1",
+			Sender:   "⚡ VOLT #abcde",
+			Content:  content,
+			Time:     "12:00:01",
+		})
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		hub.broadcast <- raw
+	}
+	hub.deletes <- 1
+
+	close(hub.stop)
+	hub.Run()
+
+	reopened, err := OpenHistory(path, 0)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer reopened.Close()
+
+	recent, maxSeq, err := reopened.LoadRecent(10)
+	if err != nil {
+		t.Fatalf("LoadRecent after reopen: %v", err)
+	}
+
+	if maxSeq != 3 {
+		t.Fatalf("maxSeq = %d, want 3 (two queued broadcasts assigned seq 2 and 3)", maxSeq)
+	}
+
+	if len(recent) != 2 || recent[0].Seq != 2 || recent[1].Seq != 3 {
+		t.Fatalf("persisted messages = %+v, want seq [2 3] with moderated seq 1 deleted", recent)
+	}
+}
+
+func TestConcurrentAppendDuringCloseDoesNotPanicOrRace(t *testing.T) {
+	for iter := 0; iter < 10; iter++ {
+		store, _ := newTestHistory(t, 0)
+
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+
+		for w := 0; w < 8; w++ {
+			wg.Add(1)
+			go func(worker int) {
+				defer wg.Done()
+				<-start
+				for i := 0; i < 100; i++ {
+					store.Append(msg(uint64(worker*100+i+1), "concurrent"))
+				}
+			}(w)
+		}
+
+		close(start)
+		if err := store.Close(); err != nil {
+			t.Fatalf("Close iter %d: %v", iter, err)
+		}
+		wg.Wait()
 	}
 }

@@ -24,19 +24,42 @@ export function useHistoryPagination({
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [olderError, setOlderError] = useState(false);
   const loadingOlderRef = useRef(false);
+  const messagesRef = useRef(messages);
+  const epochRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    messagesRef.current = messages;
+  }, [messages]);
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, []);
 
   const markSnapshot = useCallback((historyLength: number, truncated: boolean | undefined) => {
+    epochRef.current += 1;
+    abortRef.current?.abort();
+    abortRef.current = null;
+    loadingOlderRef.current = false;
+    setLoadingOlder(false);
+    setOlderError(false);
     setHasMore(snapshotHasOlder(historyLength, truncated));
   }, []);
 
   const loadOlder = useCallback(async () => {
     if (loadingOlderRef.current || !hasMore) return;
 
-    const oldest = messages.find((message) => typeof message.seq === "number")?.seq;
+    const oldest = messagesRef.current.find((message) => typeof message.seq === "number")?.seq;
     if (!oldest || oldest <= 1) {
       setHasMore(false);
       return;
     }
+
+    const epoch = epochRef.current;
+    const controller = new AbortController();
+    abortRef.current = controller;
 
     loadingOlderRef.current = true;
     setLoadingOlder(true);
@@ -45,10 +68,13 @@ export function useHistoryPagination({
     try {
       const res = await fetch(`/api/history?before=${oldest}&limit=${HISTORY_PAGE_SIZE}`, {
         credentials: "same-origin",
+        signal: controller.signal,
       });
       if (!res.ok) throw new Error(`history ${res.status}`);
 
       const page = (await res.json()) as HistoryResponse;
+      if (epochRef.current !== epoch) return;
+
       const older = page.messages ?? [];
 
       if (older.length > 0) {
@@ -58,16 +84,20 @@ export function useHistoryPagination({
 
       setHasMore(Boolean(page.hasMore));
     } catch {
+      if (epochRef.current !== epoch || controller.signal.aborted) return;
       setOlderError(true);
     } finally {
-      loadingOlderRef.current = false;
-      setLoadingOlder(false);
+      if (epochRef.current === epoch) {
+        abortRef.current = null;
+        loadingOlderRef.current = false;
+        setLoadingOlder(false);
+      }
     }
-  }, [hasMore, messages, onBeforePrepend, setMessages]);
+  }, [hasMore, onBeforePrepend, setMessages]);
 
-  // 滚到顶部附近时自动加载上一页；按钮仍然保留，加载失败也可以手动重试。
+  // 滚到顶部附近时自动加载上一页；失败时暂停自动触发，交给重试按钮手动触发，避免每次新消息到达都重复打接口。
   useEffect(() => {
-    if (!hasMore) return;
+    if (!hasMore || olderError) return;
 
     const root = scrollRef.current;
     const target = sentinelRef.current;
@@ -83,7 +113,7 @@ export function useHistoryPagination({
     observer.observe(target);
 
     return () => observer.disconnect();
-  }, [hasMore, loadOlder, scrollRef, sentinelRef]);
+  }, [hasMore, olderError, loadOlder, scrollRef, sentinelRef]);
 
   return {
     hasMore,

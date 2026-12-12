@@ -982,3 +982,41 @@ func TestSlowClientEvictionSyncsCounts(t *testing.T) {
 		t.Fatalf("counts after slow-client eviction = %d/%d, want 1/1", hub.ConnectionCount(), hub.UserCount())
 	}
 }
+
+func TestReconnectWithAheadCursorReplaysCurrentHistory(t *testing.T) {
+	srv, _, _ := newTestServer(t)
+	sender := dial(t, srv)
+	readUntil(t, sender, "snapshot")
+
+	for i := 0; i < 3; i++ {
+		if err := sender.WriteMessage(websocket.TextMessage, []byte(`{"type":"chat","content":"after-restart"}`)); err != nil {
+			t.Fatalf("write %d: %v", i, err)
+		}
+		readUntil(t, sender, "chat")
+	}
+
+	for _, cursor := range []string{"10", "18446744073709551615"} {
+		url := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws?since=" + cursor
+		conn, _, err := websocket.DefaultDialer.Dial(url, http.Header{
+			"Cookie": []string{newSessionCookieHeader(t, srv)},
+		})
+		if err != nil {
+			t.Fatalf("dial since=%s: %v", cursor, err)
+		}
+
+		snapshot := readUntil(t, conn, "snapshot")
+		conn.Close()
+
+		if snapshot.Seq != 3 {
+			t.Fatalf("since=%s snapshot seq = %d, want 3", cursor, snapshot.Seq)
+		}
+
+		if len(snapshot.History) != 3 {
+			t.Fatalf("since=%s replayed %d messages, want full 3-message history", cursor, len(snapshot.History))
+		}
+
+		if snapshot.Truncated {
+			t.Fatalf("since=%s must not report truncation on a server with 3 messages", cursor)
+		}
+	}
+}

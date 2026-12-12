@@ -422,16 +422,23 @@ func (s *MediaStore) Open(id string) (io.ReadCloser, string, error) {
 	return file, mime, nil
 }
 
-// Owns reports whether the session uploaded this image. Used to reject an image
-// message that references somebody else's upload.
+// Owns reports whether the session uploaded a non-expired image. Used to reject
+// an image message that references somebody else's or an already-expired upload.
 func (s *MediaStore) Owns(id, sessionID string) bool {
-	var owner string
-
-	if err := s.db.QueryRow(`SELECT session_id FROM media WHERE id = ?`, id).Scan(&owner); err != nil {
+	if !validMediaID(id) || sessionID == "" {
 		return false
 	}
 
-	return owner == sessionID
+	var (
+		owner     string
+		createdAt int64
+	)
+
+	if err := s.db.QueryRow(`SELECT session_id, created_at FROM media WHERE id = ?`, id).Scan(&owner, &createdAt); err != nil {
+		return false
+	}
+
+	return owner == sessionID && !s.expired(createdAt)
 }
 
 // Delete removes one uploaded image and its row. Admin moderation uses it before
