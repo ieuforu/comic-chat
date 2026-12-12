@@ -123,14 +123,6 @@ func (s *SessionStore) OnNamesChanged(fn func(prefix, display string)) {
 
 	s.names.SetOnChange(func(changed map[string]string) {
 		for key := range changed {
-			if len(key) >= 32 {
-				// Full ids are rare in the file; resolve through the derived profile to
-				// get the emoji/prefix formatting the client expects.
-				fn(key[:5], s.profileFor(key).Display())
-
-				continue
-			}
-
 			fn(key, s.profileFor(key).Display())
 		}
 	})

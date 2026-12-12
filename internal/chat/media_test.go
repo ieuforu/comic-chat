@@ -447,3 +447,45 @@ func TestImageMessageTrimsContentWhitespace(t *testing.T) {
 		t.Fatalf("image content = %q, want trimmed %q", msg.Content, id)
 	}
 }
+
+func TestExpiredMediaCannotBeSentAsImageMessage(t *testing.T) {
+	srv, _, store, media := newTestServerWithMedia(t)
+
+	owner := newSession(t, srv)
+	sessionID, ok := store.parse(owner.Value)
+	if !ok {
+		t.Fatal("cookie should parse")
+	}
+
+	resp, body := upload(t, srv, owner, "file", pngBytes(t), "image/png")
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("upload failed: %v", body)
+	}
+
+	id := body["id"].(string)
+
+	// Age past TTL without running Prune() to simulate the window before the hourly sweep.
+	if _, err := media.db.Exec(`UPDATE media SET created_at = ? WHERE id = ?`, time.Now().Add(-8*24*time.Hour).UnixMilli(), id); err != nil {
+		t.Fatal(err)
+	}
+
+	if media.Owns(id, sessionID) {
+		t.Fatal("Owns must reject expired uploads even before Prune deletes the row")
+	}
+
+	conn := dialWith(t, srv, owner)
+	readUntil(t, conn, "snapshot")
+
+	if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"image","content":"`+id+`"}`)); err != nil {
+		t.Fatalf("write expired image: %v", err)
+	}
+
+	if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"chat","content":"probe"}`)); err != nil {
+		t.Fatalf("write probe: %v", err)
+	}
+
+	probe := readUntil(t, conn, "chat")
+	if probe.Content != "probe" || probe.Seq != 1 {
+		t.Fatalf("probe = %+v, want seq=1 (expired image must be dropped without consuming a seq)", probe)
+	}
+}

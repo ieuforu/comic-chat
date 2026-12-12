@@ -32,6 +32,7 @@ type HistoryStore struct {
 	keep   int
 	queue  chan EventMessage
 	ops    chan historyOp
+	stop   chan struct{}
 	done   chan struct{}
 	closed sync.Once
 
@@ -101,6 +102,7 @@ func OpenHistory(path string, keep int) (*HistoryStore, error) {
 		keep:  keep,
 		queue: make(chan EventMessage, historyQueueSize),
 		ops:   make(chan historyOp),
+		stop:  make(chan struct{}),
 		done:  make(chan struct{}),
 	}
 
@@ -335,6 +337,13 @@ func (s *HistoryStore) Delete(seq uint64) error {
 // running is more useful than one that stalls on a slow disk.
 func (s *HistoryStore) Append(msg EventMessage) {
 	select {
+	case <-s.stop:
+		return
+	default:
+	}
+
+	select {
+	case <-s.stop:
 	case s.queue <- msg:
 	default:
 		s.mu.Lock()
@@ -345,7 +354,9 @@ func (s *HistoryStore) Append(msg EventMessage) {
 
 // Close flushes the queue and closes the database. Safe to call twice.
 func (s *HistoryStore) Close() error {
-	s.closed.Do(func() { close(s.queue) })
+	if s.stop != nil {
+		s.closed.Do(func() { close(s.stop) })
+	}
 	<-s.done
 
 	return s.db.Close()
@@ -367,7 +378,6 @@ func (s *HistoryStore) run() {
 
 	batch := make([]EventMessage, 0, historyBatchSize)
 	sincePrune := 0
-	queueClosed := false
 
 	flush := func() {
 		if len(batch) == 0 {
@@ -393,15 +403,9 @@ func (s *HistoryStore) run() {
 	}
 
 	drainQueue := func() {
-		for !queueClosed {
+		for {
 			select {
-			case msg, ok := <-s.queue:
-				if !ok {
-					queueClosed = true
-					flush()
-					return
-				}
-
+			case msg := <-s.queue:
 				batch = append(batch, msg)
 				if len(batch) >= historyBatchSize {
 					flush()
@@ -411,33 +415,21 @@ func (s *HistoryStore) run() {
 				return
 			}
 		}
-
-		flush()
 	}
 
 	for {
-		if queueClosed {
-			flush()
-			return
-		}
-
 		select {
-		case msg, ok := <-s.queue:
-			if !ok {
-				flush()
-				return
-			}
+		case <-s.stop:
+			drainQueue()
+			return
 
+		case msg := <-s.queue:
 			batch = append(batch, msg)
 
 			// Drain whatever else is already queued before committing.
 			for len(batch) < historyBatchSize {
 				select {
-				case next, nextOK := <-s.queue:
-					if !nextOK {
-						flush()
-						return
-					}
+				case next := <-s.queue:
 					batch = append(batch, next)
 				default:
 					goto commit

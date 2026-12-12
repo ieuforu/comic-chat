@@ -181,9 +181,21 @@ func (o *NameOverrides) reload() {
 		}
 	}
 
+	for key := range o.byPrefix {
+		if _, ok := byPrefix[key]; !ok {
+			changed[key] = ""
+		}
+	}
+
 	for key, name := range bySession {
 		if o.bySession[key] != name {
 			changed[key] = name
+		}
+	}
+
+	for key := range o.bySession {
+		if _, ok := bySession[key]; !ok {
+			changed[key] = ""
 		}
 	}
 
