@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { Dispatch, SetStateAction } from "react";
 
 import { LOADED_BUILD_ID, RATE_NOTICE_MS } from "../constants";
-import { countMissedMessages, mergeBySeq } from "../messages";
+import { mergeBySeq, reconcileSnapshot } from "../messages";
 import type { EventMessage, Profile } from "../types";
 
 interface UseChatSocketOptions {
@@ -85,9 +85,6 @@ export function useChatSocket({
       }
 
       if (payload.type === "snapshot") {
-        const history = payload.history ?? [];
-        const firstSnapshot = lastSeqRef.current === 0;
-
         // 快照带着服务端认定的"我是谁"，每次（重）连接都以它为准。
         // 用函数式更新比较，而不是读闭包里的 user：
         //  - 读 user 会让 effect 依赖 user，setUser 后又触发重连（无限循环）
@@ -111,30 +108,26 @@ export function useChatSocket({
           callbacksRef.current.onBuildChange();
         }
 
-        // 首次连接用快照替换；重连时只补进缺失的部分。
-        // 首次快照的 50 条是服务端内存上限，可能还有更早的库内历史。
-        if (firstSnapshot) {
-          setMessages(history);
-          callbacksRef.current.onFirstSnapshot(history.length, payload.truncated);
-        } else {
-          const previousLastSeq = lastSeqRef.current;
-          setMessages((prev) => mergeBySeq(prev, history));
+        const previousLastSeq = lastSeqRef.current;
+        const plan = reconcileSnapshot([], previousLastSeq, payload, sessionID);
 
-          // 断线期间漏掉的消息也要计入“X 条新消息”，而不是只算实时消息。
-          callbacksRef.current.onMissed(
-            countMissedMessages(history, previousLastSeq, sessionID),
-          );
+        if (plan.resetPagination) {
+          setMessages(plan.messages);
+          callbacksRef.current.onFirstSnapshot(plan.messages.length, plan.paginationTruncated);
+        } else {
+          const history = payload.history ?? [];
+          setMessages((prev) => mergeBySeq(prev, history));
+        }
+
+        if (plan.missedCount > 0) {
+          callbacksRef.current.onMissed(plan.missedCount);
         }
 
         if (payload.truncated) {
           console.warn("部分消息已过期，未能补发");
         }
 
-        let newest = payload.seq ?? 0;
-        for (const msg of history) {
-          if (typeof msg.seq === "number" && msg.seq > newest) newest = msg.seq;
-        }
-        lastSeqRef.current = Math.max(lastSeqRef.current, newest);
+        lastSeqRef.current = plan.nextLastSeq;
 
         if (payload.online !== undefined) setOnlineCount(payload.online);
       } else if (payload.type === "presence") {
