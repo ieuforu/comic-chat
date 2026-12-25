@@ -1,5 +1,6 @@
 import * as stylex from "@stylexjs/stylex";
 
+import { Icon } from "../comic/Icons";
 import { styles } from "../styles";
 import { getHeroIndex, getThemeBadge, getThemeBubble } from "../theme";
 import type { EventMessage } from "../types";
@@ -9,10 +10,11 @@ interface MessageRowProps {
   index: number;
   isMe: boolean;
   virtualize: boolean;
+  onRead: (id: string) => void;
   onZoom: (src: string) => void;
 }
 
-export function MessageRow({ message, index, isMe, virtualize, onZoom }: MessageRowProps) {
+export function MessageRow({ message, index, isMe, virtualize, onRead, onZoom }: MessageRowProps) {
   const themeIdx = getHeroIndex(message.clientId || String(index));
 
   return (
@@ -26,14 +28,21 @@ export function MessageRow({ message, index, isMe, virtualize, onZoom }: Message
     >
       <div {...stylex.props(styles.metaRow)}>
         <span
-          {...stylex.props(
-            styles.speakerBadge,
-            isMe ? styles.badgeMe : getThemeBadge(themeIdx),
-          )}
+          {...stylex.props(styles.speakerBadge, isMe ? styles.badgeMe : getThemeBadge(themeIdx))}
         >
           {isMe ? "YOU" : message.sender || "UNKNOWN"}
         </span>
         <span {...stylex.props(styles.timeLabel)}>{message.time}</span>
+        {message.type === "chat" && message.seq !== undefined && (
+          <button
+            className="ink-locate"
+            aria-label="在漫画中查看"
+            title="在漫画中查看"
+            onClick={() => onRead("msg-" + message.seq)}
+          >
+            <Icon name="frame" size={16} />
+          </button>
+        )}
       </div>
 
       <div

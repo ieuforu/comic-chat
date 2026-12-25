@@ -12,6 +12,17 @@
 
 <sub>公开演示：<https://comic.selena.ink> · <a href="https://comic.selena.ink/rules.html">规则页</a> · 学习项目，不是 IM 产品</sub>
 
+## 一起画一页
+
+两个人进同一个公开聊天室。一个人发「咖啡怎么在发光？」，另一个人接「我偷偷加了一颗星星。」试着追问「等等，哪来的星星？！」看看角色的表情和镜头怎么变。
+
+- 最新四句会排成一页。点画面可以放大、读完整对白、用方向键翻格或自动播放。手机上点右上角可以在漫画和聊天之间切换。
+- 浏览器用内置的多语言样例做文本分类，结合上一格的情绪和说话人切换来选表情、镜头与音效字。场景自动延续，也能手动选择，手动切景只在当前浏览器生效。
+- 没有文字消息时可以翻三页示例。「来点灵感」会从本地台词库里选出呼应前文的草稿，按发送后才会进入公开聊天室。原有的[房间规则](web/public/rules.html)仍然适用，分镜不调用外部模型，也不额外保存聊天记录。
+- 保存会在浏览器中导出本页 PNG，包含画面中的角色名和对白。长对白按气泡截取，图片消息、发送时间和会话编号后缀不入画。
+
+角色和场景用原创 SVG 绘制。标题字体 [Bangers](web/public/fonts/OFL.txt) 按 SIL Open Font License 随项目分发。
+
 ## 结构
 
 ```
@@ -28,6 +39,7 @@ cmd/loadtest/           压测器（独立可执行）
 web/                    React 19 + StyleX，构建到 web/dist
   public/rules.html       公开房间的社区规则 / 隐私说明
   src/App.tsx             容器：输入 / 发送 / 上传 / 页面组合
+  src/chat/comic/         本地分镜、SVG 绘制、阅读器与 PNG 导出
   src/chat/components/    PanelHeader、MessageStream、MessageRow、Composer 等展示组件
   src/chat/hooks/         useChatSocket、useChatScroll、useHistoryPagination、useAutoReload、useComicFx
   src/chat/               types / constants / messages / theme / styles

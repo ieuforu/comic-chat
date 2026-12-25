@@ -2,6 +2,7 @@ import type { RefObject } from "react";
 import * as stylex from "@stylexjs/stylex";
 
 import { ALWAYS_RENDER_RECENT, SNAPSHOT_HISTORY } from "../constants";
+import { Pen } from "../comic/Icons";
 import { styles } from "../styles";
 import type { EventMessage } from "../types";
 import { LoadOlderRow } from "./LoadOlderRow";
@@ -19,6 +20,7 @@ interface MessageStreamProps {
   onScroll: () => void;
   onWheel: () => void;
   onTouchStart: () => void;
+  onRead: (id: string) => void;
   onZoom: (src: string) => void;
 }
 
@@ -34,6 +36,7 @@ export function MessageStream({
   onScroll,
   onWheel,
   onTouchStart,
+  onRead,
   onZoom,
 }: MessageStreamProps) {
   return (
@@ -56,7 +59,15 @@ export function MessageStream({
         )}
 
       {messages.length === 0 ? (
-        <li {...stylex.props(styles.emptyNotice)}>NO DIALOGUE YET...</li>
+        <li className="ink-blank">
+          <Pen />
+          <h3>第一句，由你来</h3>
+          <p>
+            每句对白会变成一格漫画。
+            <br />
+            叫上朋友，一起把故事接下去。
+          </p>
+        </li>
       ) : (
         messages.map((item, idx) => (
           <MessageRow
@@ -66,6 +77,7 @@ export function MessageStream({
             isMe={item.clientId === selfSessionId}
             virtualize={idx < messages.length - ALWAYS_RENDER_RECENT}
             onZoom={onZoom}
+            onRead={onRead}
           />
         ))
       )}

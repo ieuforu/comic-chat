@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import * as stylex from "@stylexjs/stylex";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Board } from "./chat/comic/Board";
+import { direct, prompts, type Scene } from "./chat/comic/director";
+import { Icon } from "./chat/comic/Icons";
 
 import { Composer } from "./chat/components/Composer";
-import { Decorations } from "./chat/components/Decorations";
 import { FxOverlay } from "./chat/components/FxOverlay";
 import { JumpButton } from "./chat/components/JumpButton";
 import { Lightbox } from "./chat/components/Lightbox";
@@ -21,11 +22,15 @@ import {
   TYPING_THROTTLE_MS,
   readDraft,
 } from "./chat/constants";
-import { styles } from "./chat/styles";
 import type { EventMessage } from "./chat/types";
 
 export default function App() {
   const [messages, setMessages] = useState<EventMessage[]>([]);
+  const [scene, setScene] = useState<Scene>();
+  const [reading, setReading] = useState<string | null>(null);
+  const [chatting, setChatting] = useState(false);
+  const [inspiring, setInspiring] = useState(false);
+  const frames = useMemo(() => direct(messages, scene), [messages, scene]);
   const [input, setInput] = useState(readDraft);
   const [uploading, setUploading] = useState(false);
   // 点击图片后全屏查看
@@ -92,8 +97,8 @@ export default function App() {
   const sessionID = user?.sessionId ?? "";
   const closeLightbox = useCallback(() => setZoomed(null), []);
 
-  const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const value = e.target.value;
+  const handleInputChange = (value: string) => {
+    setInspiring(false);
     setInput(value);
     inputRef.current = value;
 
@@ -171,6 +176,8 @@ export default function App() {
 
       // 图片占一条独立消息，content 只放 media id
       if (!sendImage(media.id)) throw new Error("socket closed");
+      setChatting(true);
+      markSent();
     } catch {
       showNotice("上传失败，请重试");
     } finally {
@@ -196,7 +203,7 @@ export default function App() {
     const content = input.trim();
     if (!content || !canSend()) return;
 
-    if ([...content].length > 500) {
+    if ([...content].length > MAX_CHAT_RUNES) {
       showNotice(`单条消息最多 ${MAX_CHAT_RUNES} 字`);
       return;
     }
@@ -234,58 +241,82 @@ export default function App() {
     triggerFx(); // 触发波普拟声词动效
   };
 
-  // 格式化输入中提示文字
-  const typingUsers = Object.values(typingMap);
-
   return (
-    <div {...stylex.props(styles.comicPage)}>
-      <Decorations />
-
-      <div {...stylex.props(styles.comicPanel)}>
-        <PanelHeader
-          buildId={LOADED_BUILD_ID}
-          connected={connected}
-          retrying={retrying}
-          onlineCount={onlineCount}
+    <div className="ink-app" data-chat={chatting}>
+      <PanelHeader
+        buildId={LOADED_BUILD_ID}
+        connected={connected}
+        retrying={retrying}
+        onlineCount={onlineCount}
+        chatting={chatting}
+        latestIsImage={messages.at(-1)?.type === "image"}
+        toggle={() => {
+          setChatting(!chatting);
+          if (!chatting && atBottom) requestAnimationFrame(() => scrollToBottom("auto"));
+        }}
+      />
+      <main className="ink-main">
+        <Board
+          frames={frames}
+          chatting={chatting}
+          scene={scene}
+          onScene={setScene}
+          reading={reading}
+          onRead={setReading}
+          hasOlder={hasMore}
+          loading={loadingOlder}
+          onLoad={() => void loadOlder()}
+          failed={olderError}
         />
-
-        <MessageStream
-          messages={messages}
-          selfSessionId={sessionID}
-          scrollRef={scrollRef}
-          sentinelRef={topSentinelRef}
-          hasMore={hasMore}
-          loadingOlder={loadingOlder}
-          olderError={olderError}
-          onLoadOlder={() => void loadOlder()}
-          onScroll={handleScroll}
-          onWheel={cancelProgrammaticScroll}
-          onTouchStart={cancelProgrammaticScroll}
-          onZoom={(src) => setZoomed(src)}
-        />
-
-        <JumpButton
-          visible={!atBottom}
-          count={newMessages}
-          onClick={() => scrollToBottom("smooth")}
-        />
-
-        <FxOverlay effects={effects} />
-        <Lightbox src={zoomed} onClose={closeLightbox} />
-
-        <Composer
-          input={input}
-          connected={connected}
-          uploading={uploading}
-          rateNotice={rateNotice}
-          updateNotice={updateNotice}
-          typingUsers={typingUsers}
-          user={user}
-          onInputChange={handleInputChange}
-          onPaste={handlePaste}
-          onSubmit={sendMessage}
-        />
-      </div>
+        <section className="ink-dock" aria-label="聊天室">
+          <header className="ink-chathead">
+            <h2>
+              <Icon name="chat" size={22} />
+              实时对白
+            </h2>
+            <span>LIVE CHAT</span>
+          </header>
+          <div className="ink-chat">
+            <MessageStream
+              messages={messages}
+              selfSessionId={sessionID}
+              scrollRef={scrollRef}
+              sentinelRef={topSentinelRef}
+              hasMore={hasMore}
+              loadingOlder={loadingOlder}
+              olderError={olderError}
+              onLoadOlder={() => void loadOlder()}
+              onScroll={handleScroll}
+              onWheel={cancelProgrammaticScroll}
+              onTouchStart={cancelProgrammaticScroll}
+              onZoom={setZoomed}
+              onRead={setReading}
+            />
+            <JumpButton
+              visible={!atBottom}
+              count={newMessages}
+              onClick={() => scrollToBottom("smooth")}
+            />
+          </div>
+          <Composer
+            input={input}
+            connected={connected}
+            uploading={uploading}
+            rateNotice={rateNotice}
+            updateNotice={updateNotice}
+            typingUsers={Object.values(typingMap)}
+            user={user}
+            onInputChange={handleInputChange}
+            onPaste={handlePaste}
+            onSubmit={sendMessage}
+            ideas={prompts(frames)}
+            inspiring={inspiring}
+            onIdeas={() => setInspiring(!inspiring)}
+          />
+        </section>
+      </main>
+      <FxOverlay effects={effects} />
+      <Lightbox src={zoomed} onClose={closeLightbox} />
     </div>
   );
 }

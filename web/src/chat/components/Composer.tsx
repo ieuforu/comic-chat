@@ -1,7 +1,6 @@
-import type { ChangeEvent, ClipboardEvent, FormEvent } from "react";
-import * as stylex from "@stylexjs/stylex";
-
-import { styles } from "../styles";
+import type { ClipboardEvent, FormEvent } from "react";
+import { MAX_CHAT_RUNES } from "../constants";
+import { Icon } from "../comic/Icons";
 import type { Profile } from "../types";
 
 interface ComposerProps {
@@ -12,9 +11,12 @@ interface ComposerProps {
   updateNotice: string;
   typingUsers: string[];
   user: Profile | null;
-  onInputChange: (e: ChangeEvent<HTMLInputElement>) => void;
+  onInputChange: (value: string) => void;
   onPaste: (e: ClipboardEvent<HTMLInputElement>) => void;
   onSubmit: (e: FormEvent) => void;
+  ideas: string[];
+  inspiring: boolean;
+  onIdeas: () => void;
 }
 
 export function Composer({
@@ -28,60 +30,65 @@ export function Composer({
   onInputChange,
   onPaste,
   onSubmit,
+  ideas,
+  inspiring,
+  onIdeas,
 }: ComposerProps) {
-  const typingText =
-    typingUsers.length === 1
-      ? `${typingUsers[0]} 正在构思对白...`
-      : typingUsers.length > 1
-        ? `${typingUsers.join(", ")} 正在激烈辩论...`
-        : "";
-
+  const typingText = typingUsers.length
+    ? typingUsers.slice(0, 2).join("、") + " 正在构思对白…"
+    : "";
+  const count = Array.from(input).length;
+  const notice = uploading ? "正在上传图片…" : rateNotice || updateNotice || typingText;
   return (
-    <>
-      {updateNotice && (
-        <div role="status" aria-live="polite" {...stylex.props(styles.updateBanner)}>
-          {updateNotice}
+    <div className="ink-composer">
+      {inspiring && !input && (
+        <div className="ink-options" id="suggestions">
+          {ideas.map((text) => (
+            <button
+              key={text}
+              onClick={() => {
+                onInputChange(text);
+                document.getElementById("dialogue")?.focus();
+              }}
+            >
+              {text}
+              <Icon name="arrow" size={15} />
+            </button>
+          ))}
         </div>
       )}
-
-      <div {...stylex.props(styles.inputAreaWrapper)}>
-        <div {...stylex.props(styles.typingBar)}>
-          {uploading ? (
-            <span>📤 正在上传图片…</span>
-          ) : rateNotice ? (
-            <span>⏳ {rateNotice}</span>
-          ) : (
-            typingText && (
-              <>
-                <span>🗯️</span>
-                <span>{typingText}</span>
-              </>
-            )
-          )}
-        </div>
-
-        <form onSubmit={onSubmit} {...stylex.props(styles.inputForm)}>
-          <input
-            {...stylex.props(styles.comicInput)}
-            value={input}
-            maxLength={500}
-            placeholder={`Say something, ${user ? `${user.emoji} ${user.name}` : "…"}...`}
-            onChange={onInputChange}
-            onPaste={onPaste}
-          />
-          <button
-            type="submit"
-            disabled={!connected}
-            {...stylex.props(styles.comicButton, !connected && styles.comicButtonDisabled)}
-          >
-            POW!
+      <div className="ink-meta">
+        <span role="status">
+          {notice || (user ? user.emoji + " " + user.name + " · 公开房间" : "等待加入…")}
+        </span>
+        {!input && (
+          <button type="button" aria-expanded={inspiring} onClick={onIdeas}>
+            <Icon name={inspiring ? "close" : "idea"} size={16} />
+            {inspiring ? "收起" : "来点灵感"}
           </button>
-        </form>
-
-        <div {...stylex.props(styles.learningNote)}>
-          LEARNING PROJECT · 非 IM · 随时可能关闭
-        </div>
+        )}
+        {input.length > 0 && (
+          <small data-excess={count > MAX_CHAT_RUNES}>
+            {count} / {MAX_CHAT_RUNES}
+          </small>
+        )}
       </div>
-    </>
+      <form onSubmit={onSubmit}>
+        <input
+          id="dialogue"
+          aria-label="对白"
+          autoComplete="off"
+          value={input}
+          maxLength={MAX_CHAT_RUNES * 2}
+          placeholder="输入一句对白…"
+          enterKeyHint="send"
+          onChange={(event) => onInputChange(event.target.value)}
+          onPaste={onPaste}
+        />
+        <button type="submit" aria-label="发送对白" disabled={!connected || !input.trim()}>
+          POW!
+        </button>
+      </form>
+    </div>
   );
 }

@@ -10,6 +10,16 @@ A Go + React real-time chatroom experiment with WebSocket messaging, deduplicate
 
 <sub>Live demo: <https://comic.selena.ink> · <a href="https://comic.selena.ink/rules.html">Rules</a> · Engineering experiment, not an IM product</sub>
 
+## Play a scene
+
+Two people can improvise a comic by joining the same public room. Try sending “咖啡怎么在发光？” and have a friend answer “我偷偷加了一颗星星。” The comic follows the latest four lines. Tap a panel to read the full message, use the arrow keys to turn panels or let the player advance automatically. On phones, switch between the strip and chat from the header.
+
+- A small in-browser text classifier uses authored multilingual samples, speaker changes and the previous beat to pick expressions and camera angles. Scene cues persist until the next change. The scene picker overrides the setting only in your browser.
+- While the room has no text, three sample strips appear. The inspiration button suggests editable lines from a local collection. Only pressing send posts your draft. Dialogue still goes to the public chat server under the existing [room rules](web/public/rules.html). No model keys, remote inference or additional history store are required.
+- Save exports the visible panels as a PNG in your browser. Long captions are abbreviated on the drawing. Image uploads stay in chat. The export omits chat timestamps and session suffixes, but includes the displayed character names and dialogue.
+
+Original panel art is rendered in SVG. The masthead uses [Bangers](web/public/fonts/OFL.txt), bundled under the SIL Open Font License.
+
 ## Project Layout
 
 ```text
@@ -26,6 +36,7 @@ cmd/loadtest/           Standalone WebSocket load generator
 web/                    React 19 + StyleX, builds into web/dist
   public/rules.html       Public room rules and privacy notice
   src/App.tsx             Page shell: input, send, upload, layout composition
+  src/chat/comic/         Local scene direction, SVG illustrations, reader and PNG export
   src/chat/components/    PanelHeader, MessageStream, MessageRow, Composer, etc.
   src/chat/hooks/         useChatSocket, useChatScroll, useHistoryPagination, useAutoReload, useComicFx
   src/chat/               types, constants, messages, theme, styles
